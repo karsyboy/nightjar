@@ -525,7 +525,7 @@ impl App {
         }
         // The quit-and-start prompt's plan holds the renderer's device, and a launch's checks may
         // still decode on it.
-        let busy = self.streaming.is_some()
+        let busy = self.stream_holds_renderer()
             || self.attempts.is_busy()
             || self.probe.is_some()
             || !self.ending_probes.is_empty()
@@ -565,7 +565,7 @@ impl App {
         if !kms_auto_planes || sdl::renderer_name(self.renderer) != "gpu" {
             return;
         }
-        let busy = self.streaming.is_some()
+        let busy = self.stream_holds_renderer()
             || self.attempts.is_busy()
             || self.probe.is_some()
             || !self.ending_probes.is_empty()
@@ -602,7 +602,7 @@ impl App {
     // Linux & macOS (Unix): Windows uses `win_renderer::App::sync_hdr_calibration_swapchain`.
     #[cfg(unix)]
     pub(crate) fn sync_hdr_calibration_swapchain(&mut self) -> bool {
-        if self.streaming.is_some()
+        if self.stream_holds_renderer()
             || self.attempts.is_busy()
             || self.probe.is_some()
             || !self.ending_probes.is_empty()
@@ -750,7 +750,7 @@ impl App {
 
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     pub(crate) fn switch_for_stream(&mut self, settings: &config::Settings) {
-        if self.streaming.is_some()
+        if self.stream_holds_renderer()
             || self.attempts.is_busy()
             || self.probe.is_some()
             || !self.ending_probes.is_empty()
@@ -796,7 +796,7 @@ impl App {
     pub(crate) fn apply_graphics_card(&mut self) {
         let choice = self.launcher.settings.graphics_card;
         if choice == self.graphics_card
-            || self.streaming.is_some()
+            || self.stream_holds_renderer()
             || self.pending_replace.is_some()
             || self.recovery.is_lost()
             || self.recovery.pending_reconnect.is_some()
@@ -856,7 +856,7 @@ impl App {
         if !hdr_swapchain || self.hdr_leave_retry.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        let busy = self.streaming.is_some()
+        let busy = self.stream_holds_renderer()
             || self.pending_replace.is_some()
             || self.attempts.is_connecting()
             || self.attempts.is_busy()
@@ -888,7 +888,7 @@ impl App {
     pub(crate) fn apply_renderer_choice(&mut self) {
         let choice = self.launcher.settings.renderer;
         if choice == self.renderer_state.choice
-            || self.streaming.is_some()
+            || self.stream_holds_renderer()
             || self.pending_replace.is_some()
         {
             return;
@@ -1236,6 +1236,10 @@ impl App {
 
     /// Ends the stream with `exit` and updates `--autostream` if active.
     pub(crate) fn finish_stream_exit(&mut self, exit: Exit) {
+        // A split screen side that ended for good leaves the other to play alone.
+        if self.split_stream_exit(&exit) {
+            return;
+        }
         let planned = matches!(exit, Exit::User);
         self.end_stream(exit);
         let reconnecting = self.attempts.is_connecting() || self.has_pending_device_reconnect();

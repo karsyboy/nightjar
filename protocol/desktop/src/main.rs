@@ -207,6 +207,9 @@ struct App {
     cli: Option<cli::CliLaunch>,
     /// Dual screen mode: the second screen's process, for as long as this stream runs.
     second_screen: Option<second_screen::Companion>,
+    /// Split screen: two PCs' streams sharing the window (`app::split`), from its start until
+    /// one side is left.
+    split: Option<app::SplitScreen>,
     /// The 4:4:4 and 10-bit decoder check for a decoder and the formats it checked, done at the
     /// first launch that asks: the decoder stays the same while Nightjar runs, and a renderer
     /// switch drops it.
@@ -1196,6 +1199,7 @@ fn init_app_inner(
         open_play,
         cli,
         second_screen: None,
+        split: None,
         color_probed: None,
         base_probed: None,
         base_probe_retried: None,

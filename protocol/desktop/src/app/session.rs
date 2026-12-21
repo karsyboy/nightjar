@@ -433,6 +433,7 @@ impl App {
         self.loop_times = LoopTimes::default();
         self.streaming = Some((streaming, TimerResolution::begin()));
         self.start_second_screen(&settings);
+        self.split_began();
     }
 
     /// Dual screen mode: a stream of a game, with a second monitor and a PC that keeps a second
@@ -560,7 +561,7 @@ impl App {
 
     /// Use the same choice for the Control Center's warning and the actual
     /// disconnect. An explicit CLI choice wins over this game's saved preference.
-    fn disconnect_quits(&self, streaming: &Streaming) -> bool {
+    pub(crate) fn disconnect_quits(&self, streaming: &Streaming) -> bool {
         let host = streaming.host_id;
         let app = streaming.app();
         let given = self
@@ -809,6 +810,8 @@ impl App {
         // A second screen that fails during the stream says so on it; the launcher's frames
         // only run again once the stream has ended.
         self.second_screen_step();
+        // Split screen: the other side runs on, and the keyboard's side presents.
+        self.split_step();
         let window = self.window;
         let renderer = self.renderer;
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -1135,6 +1138,16 @@ impl App {
         } else {
             streaming.wait()
         };
+        // Split screen: until either side's next picture.
+        let wait = match self
+            .split
+            .as_ref()
+            .filter(|s| s.both_play())
+            .and_then(SplitScreen::other)
+        {
+            Some(other) => split_wait(wait, other.wait()),
+            None => wait,
+        };
         let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         let wait = match wait {
             stream::Wait::For(d) => {
@@ -1428,8 +1441,13 @@ impl App {
             overlay.pc_keyboard.visible || overlay.radial_wheel.is_overlay_visible(),
             overlay.agent_banner_visible(),
         );
+        // Split screen: the other side draws into its half of this frame (`stream::split`).
+        let mut split_other = split_views(self.split.as_mut(), streaming, renderer);
         let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
+            if let Some(other) = split_other.as_deref_mut() {
+                split_draw_other(other, s, renderer);
+            }
             // The overlay draws into a display plane's own renderer while the planes show the
             // stream (`kms_scanout`): the gui's textures move to the renderer it draws with.
             released_textures |=
@@ -1482,6 +1500,12 @@ impl App {
         });
         if screenshot || agent_capture {
             sdl::read_back_frames(main_renderer, false);
+        }
+        // The present that carried the other side's picture counts it, or keeps it for the next.
+        if let Some(other) = split_other
+            && let Some(flip) = streaming.split_last_flip()
+        {
+            other.split_presented(flip);
         }
         let kms_engaged_now = streaming.kms_overlay_engaged();
         if agent_capture && !agent_capture_done {
@@ -1839,6 +1863,10 @@ impl App {
         self.note_render_device(SDL_EventType(unsafe { event.r#type }));
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.take_pairing_url(event) {
+            return;
+        }
+        // Split screen: the other side's controllers play there.
+        if self.split_route_event(event) {
             return;
         }
         self.dispatch_stream_event_inner(event);

@@ -11,6 +11,7 @@ fn launch(host: &str, app: Option<&str>, quit_on_exit: bool) -> Parsed {
         quit_on_exit,
         join: None,
         options: StreamOptions::default(),
+        split: None,
     })
 }
 
@@ -314,6 +315,7 @@ fn launch_of(host: &str, app: &str) -> Launch {
         quit_on_exit: true,
         join: None,
         options: StreamOptions::default(),
+        split: None,
     }
 }
 
@@ -524,6 +526,7 @@ fn cli(app: Option<&str>, quit_on_exit: bool) -> CliLaunch {
             quit_on_exit,
             join: None,
             options: StreamOptions::default(),
+            split: None,
         },
         7,
     )
@@ -725,6 +728,7 @@ fn only_a_start_without_a_frontend_shows_an_error_box() {
         quit_on_exit: true,
         join: None,
         options: StreamOptions::default(),
+        split: None,
     };
     assert!(!shows_error_box(Some(&launch)));
 }
@@ -979,6 +983,7 @@ fn second_screen_join_launches_immediately_via_host_seen_without_waiting_for_app
                 quit_on_exit: true,
                 join: Some(77),
                 options: StreamOptions::default(),
+                split: None,
             },
             &hosts,
         )
@@ -1025,4 +1030,47 @@ fn split_mcp_bridge_defaults_dev_off_and_parses_opt_in_flag() {
     assert!(cfg.allow_control);
     assert!(cfg.allow_dev);
     assert_eq!(cfg.socket, Some(std::path::PathBuf::from("/tmp/nj.sock")));
+}
+
+#[test]
+fn split_screen_names_a_second_pc_and_game() {
+    use nightjar_policy::split_screen::Layout;
+    let parsed = args(&[
+        "--host", "pc-a", "--app", "Game A", "--split-host", "pc-b", "--split-app", "Game B",
+        "--split-layout", "top-bottom", "--split-share=60", "--split-profile", "4K TV",
+    ]);
+    let Ok(Parsed::Launch(launch)) = parsed else {
+        panic!("not a launch: {parsed:?}");
+    };
+    assert_eq!(
+        launch.split,
+        Some(SplitTarget {
+            host: "pc-b".into(),
+            app: "Game B".into(),
+            layout: Layout::TopBottom,
+            share: 60,
+            profile: Some("4K TV".into()),
+        })
+    );
+    // Without the rest: side by side, an even share, the main settings.
+    let Ok(Parsed::Launch(launch)) =
+        args(&["--host", "a", "--app", "x", "--split-host", "b", "--split-app", "y"])
+    else {
+        panic!("not a launch");
+    };
+    let split = launch.split.expect("split screen");
+    assert_eq!((split.layout, split.share, split.profile), (Layout::SideBySide, 50, None));
+}
+
+#[test]
+fn split_screen_refuses_what_it_cannot_start() {
+    let base = ["--host", "a", "--app", "x"];
+    let with = |more: &[&str]| args(&base.iter().chain(more).copied().collect::<Vec<_>>());
+    assert!(with(&["--split-host", "b"]).is_err(), "no second game");
+    assert!(with(&["--split-app", "y"]).is_err(), "no second PC");
+    assert!(with(&["--split-layout", "diagonal", "--split-host", "b", "--split-app", "y"]).is_err());
+    assert!(with(&["--split-share", "95", "--split-host", "b", "--split-app", "y"]).is_err());
+    assert!(with(&["--split-share", "half", "--split-host", "b", "--split-app", "y"]).is_err());
+    assert!(args(&["--host", "a", "--split-host", "b", "--split-app", "y"]).is_err(), "no first game");
+    assert!(args(&["--split-host", "b", "--split-app", "y"]).is_err(), "no first PC");
 }

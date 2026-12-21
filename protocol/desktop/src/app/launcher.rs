@@ -18,6 +18,7 @@ impl App {
     /// A retry must keep the original PC, app and resume intent, even if discovery has
     /// changed the current selection. The PC may have disappeared while connecting.
     fn attempt_failed(&mut self, connecting: &Connecting, body: String) {
+        self.split_launch_failed();
         let plan = connecting.plan();
         let kind = LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.mic_only);
         let mode = stream::stream_mode(&connecting.settings, plan.display);

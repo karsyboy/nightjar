@@ -14,6 +14,7 @@ mod launcher;
 mod overlay;
 mod renderer;
 mod session;
+mod split;
 mod win_renderer;
 
 pub(crate) use launch::*;
@@ -22,6 +23,7 @@ pub(crate) use launcher::*;
 pub(crate) use overlay::*;
 pub(crate) use renderer::*;
 pub(crate) use session::*;
+pub(crate) use split::*;
 
 /// The name of app `app` on `host`: its entry in the PC's list, else its game in the PC's library.
 fn app_name_of(host: &hosts::Host, app: i32) -> Option<String> {

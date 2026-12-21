@@ -241,6 +241,68 @@ impl App {
             return;
         }
         let message = self.launcher.message_shown();
+        // Split screen: the first side's PC and game are found; now the second's.
+        if let Some(first) = cli.split_first {
+            let identity = self.hosts.identity().is_some();
+            let Some(second) = cli.split_second.as_mut() else {
+                return;
+            };
+            let seen = cli::Seen {
+                identity,
+                host: second.host_seen(&self.hosts),
+                message: None,
+                busy: false,
+                confirming: false,
+            };
+            match second.next(&seen) {
+                cli::Step::Wait | cli::Step::OpenApps(_) => {}
+                cli::Step::LoadApps(id) => self.hosts.load_apps(id),
+                cli::Step::Launch(host, app, _) => {
+                    let target = cli.launch.split.clone().expect("split screen flags");
+                    cli.split_first = None;
+                    cli.split_second = None;
+                    let layout_profile = target.profile.as_deref().and_then(|name| {
+                        self.launcher
+                            .profiles
+                            .entries
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(name))
+                            .map(|p| p.id)
+                    });
+                    if target.profile.is_some() && layout_profile.is_none() {
+                        eprintln!(
+                            "nightjar: split screen: no profile named {}; the main settings give the layout",
+                            target.profile.as_deref().unwrap_or_default()
+                        );
+                    }
+                    let side = |host, app| SideSetup {
+                        host,
+                        app,
+                        profile: None,
+                        audio_output: String::new(),
+                        microphone: String::new(),
+                    };
+                    let setup = SplitSetup {
+                        layout: target.layout,
+                        share: target.share,
+                        layout_profile,
+                        sides: [side(first.0, first.1), side(host, app)],
+                    };
+                    if let Err(why) = self.start_split(setup) {
+                        if let Some(cli) = self.cli.as_mut() {
+                            cli.fail(why);
+                        }
+                        self.running = false;
+                    }
+                }
+                cli::Step::Fail(why) => {
+                    cli.fail(&format!("split screen: {why}"));
+                    self.running = false;
+                }
+                cli::Step::Close => self.running = false,
+            }
+            return;
+        }
         // The stream and any reconnect are over: --quit-on-exit closes Nightjar once any host reason arrives.
         if cli_stream_settled(
             self.streaming.is_some(),
@@ -263,6 +325,9 @@ impl App {
             cli::Step::Wait => {}
             cli::Step::OpenApps(id) => self.command(Command::OpenApps(id)),
             cli::Step::LoadApps(id) => self.hosts.load_apps(id),
+            cli::Step::Launch(host, app, _) if cli.split_second.is_some() => {
+                cli.split_first = Some((host, app));
+            }
             cli::Step::Launch(host, app, resume) => {
                 let kind = if cli.launch.join == Some(app) {
                     LaunchKind::JoinRunning
@@ -362,6 +427,7 @@ impl App {
         mode: Option<(u32, u32, u32, u32)>,
         body: String,
     ) {
+        self.split_launch_failed();
         let (host_id, app_id, ..) = launch;
         let host = self.hosts.get(host_id);
         let mode = mode.or_else(|| {
@@ -706,14 +772,16 @@ impl App {
             return;
         }
         let listed = matches!(&host.apps, Apps::Loaded(apps) if apps.contains(&app));
-        let mut settings = host.record.settings(
-            &self.launcher.profiles.settings(
+        // A split screen side starts from its own profile, where it names one.
+        let base = self.split_base_settings(host_id).unwrap_or_else(|| {
+            self.launcher.profiles.settings(
                 &self.launcher.settings,
                 self.launcher
                     .network
                     .kind(&self.launcher.profiles.home_wifi),
-            ),
-        );
+            )
+        });
+        let mut settings = host.record.settings(&base);
         if let Some(overrides) = host.record.app_settings(&app.uuid, app.id) {
             settings = overrides.apply(&settings);
         }
@@ -749,6 +817,7 @@ impl App {
         if second_screen::this_process() {
             second_screen::stream_settings(&mut settings);
         }
+        self.apply_split_side(host_id, &mut settings);
         // On cellular or metered networks apply the dedicated mobile bitrate cap when configured.
         let metered_net = self.launcher.network.cellular || self.launcher.network.metered;
         if settings.mobile_bitrate_kbps > 0 && metered_net {

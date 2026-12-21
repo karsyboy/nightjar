@@ -1,0 +1,297 @@
+//! A stream's part in split screen (`nightjar_policy::split_screen`, `docs/split-screen.md`): two
+//! streams from two PCs in one window, each drawn straight into its half of the window's back
+//! buffer, and the window presented once.
+//!
+//! One side presents: its [`Streaming::present`] runs as it does alone, with its pacing, V-Sync or
+//! VRR, phase lock, Frame Warp and the checks around the present. The other side draws inside that
+//! present, after the first side's picture and before the overlay ([`Streaming::draw_split_side`]),
+//! through the same drawing as a stream alone ([`Streaming::draw_picture`]): its own plane pass,
+//! upscaler, 3D LUT and HDR conversion, into its own half. Nothing is copied that a stream alone
+//! would not copy, and the window stays one opaque image the size of the screen, which a
+//! compositor can scan out as it would one stream's.
+//!
+//! The side that presents draws a frame whenever either side has a picture due
+//! ([`Streaming::split_due`]), so each side's picture goes out at the first present after it is
+//! due, as a stream's alone does. Each side reports its phase against the one display, so two PCs
+//! that take phase lock both time their frames to the same refresh.
+
+use super::render::Shown;
+use super::*;
+
+/// Where a side of a split screen draws, set by the app before each frame.
+#[derive(Clone, Copy, PartialEq)]
+pub struct SplitView {
+    /// The side's half of the window, in the window's pixels (`split_screen::side_rects`).
+    pub area: SDL_FRect,
+    /// For the side that draws second: whether the frame the presenting side cleared writes PQ
+    /// (`present::VideoOnly`), which its plane pass then writes too.
+    pub pq_target: bool,
+    /// For the side that presents: whether the other side's picture draws with the plane pass, so
+    /// the frame may still be video only.
+    pub other_draws_planes_direct: bool,
+}
+
+/// A side's split screen state.
+#[derive(Default)]
+pub(super) struct SplitState {
+    pub(super) view: Option<SplitView>,
+    /// The picture this side drew into the presenting side's frame, until that present went out
+    /// ([`Streaming::split_presented`]).
+    frame: Option<present::Pending>,
+    /// When this side began drawing it.
+    begin_us: u64,
+    /// The presenting side's last present: when it went out and came back, or None if it was
+    /// refused (the last one still waited for the display).
+    pub(super) last_flip: Option<Option<(u64, u64)>>,
+}
+
+/// Where a stream's picture fits in an `output` of the window's size: the whole window, or the
+/// side's half. Its origin, then its size.
+pub(super) fn area(state: Option<&SplitState>, output: (i32, i32)) -> ((f32, f32), (i32, i32)) {
+    match state.and_then(|state| state.view) {
+        Some(view) => (
+            (view.area.x, view.area.y),
+            (view.area.w.round() as i32, view.area.h.round() as i32),
+        ),
+        None => ((0.0, 0.0), output),
+    }
+}
+
+/// The window's rectangle for a side's half, as SDL draws into it.
+pub fn view_rect(rect: nightjar_policy::split_screen::Rect) -> SDL_FRect {
+    SDL_FRect {
+        x: rect.x as f32,
+        y: rect.y as f32,
+        w: rect.w as f32,
+        h: rect.h as f32,
+    }
+}
+
+impl Streaming {
+    /// Puts this stream in its half of a split screen, or (None) back over the whole window.
+    pub fn set_split_view(&mut self, view: Option<SplitView>) {
+        let current = self.split.as_ref().and_then(|state| state.view);
+        let moved = current.map(|v| v.area) != view.map(|v| v.area);
+        match (&mut self.split, view) {
+            (Some(state), Some(view)) => state.view = Some(view),
+            (slot @ None, Some(view)) => {
+                *slot = Some(SplitState {
+                    view: Some(view),
+                    ..SplitState::default()
+                })
+            }
+            (slot, None) => {
+                if let Some(frame) = slot.take().and_then(|state| state.frame) {
+                    self.skipped_picture.get_or_insert(frame);
+                }
+            }
+        }
+        if moved {
+            // The picture moves or grows: draw it again where it now is, and let input follow it.
+            self.mobile.last_video_rect = None;
+            self.needs_redraw = true;
+        }
+    }
+
+    /// The half this stream draws in, if it shares the window.
+    pub fn split_view(&self) -> Option<SplitView> {
+        self.split.as_ref().and_then(|state| state.view)
+    }
+
+    /// Whether this side has a picture due or a redraw to make, so the presenting side draws a
+    /// frame for it now.
+    pub fn split_due(&self, now_us: u64) -> bool {
+        self.needs_redraw
+            || self.skipped_picture.is_some()
+            || self.pacer.next_due().is_some_and(|due| due <= now_us)
+            || self.skipped.due_us().is_some_and(|due| due <= now_us)
+    }
+
+    /// Whether this side's current picture draws with the plane pass.
+    pub fn split_draws_planes_direct(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.texture.draws_planes_direct();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// Whether the frame this side cleared writes PQ (`present::VideoOnly`).
+    pub fn split_pq_target(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.texture.pq_target();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// Draws this side's newest due picture, or its last one again, into its half of the frame
+    /// the other side presents: taken from its pacer, uploaded and drawn as a stream alone draws
+    /// it, but without a present of its own. Called from the presenting side's overlay pass, after
+    /// its picture and before the overlay. Returns whether it drew.
+    pub fn draw_split_side(&mut self, renderer: *mut SDL_Renderer) -> bool {
+        if self.split_view().is_none() || self.exit.is_some() || self.check_render_device_lost() {
+            return false;
+        }
+        let now = session::now_us();
+        let overdue = self.skipped.take_due(now);
+        let (picture, mut dropped) = self.pacer.take_due(now);
+        let (mut picture, replaced) =
+            present::take_over_kept(picture, &mut self.skipped_picture, overdue);
+        dropped += replaced;
+        self.window.dropped_pacing += dropped;
+        self.shared
+            .counters
+            .replaced
+            .fetch_add(u64::from(dropped), Ordering::Relaxed);
+        let will_freshly_upload = picture.as_ref().is_some_and(|p| {
+            let already_uploaded =
+                p.uploaded && self.uploaded_epoch == self.texture.destroy_epoch();
+            !already_uploaded && !p.decoded.picture.is_taken()
+        });
+        self.prepare_color_lut(
+            renderer,
+            will_freshly_upload
+                .then(|| picture.as_ref().map(|p| &p.decoded))
+                .flatten(),
+            false,
+            will_freshly_upload,
+        );
+        let mut fresh = false;
+        let mut failed = false;
+        if let Some(p) = &mut picture {
+            self.sample_phase(renderer, p, now);
+            if p.uploaded && self.uploaded_epoch != self.texture.destroy_epoch() {
+                p.uploaded = false;
+            }
+            if p.uploaded {
+                self.unshown.shown();
+            } else if p.decoded.picture.is_taken() {
+                failed = true;
+            } else if self.texture.upload_take(renderer, &mut p.decoded) {
+                p.uploaded = true;
+                self.uploaded_epoch = self.texture.destroy_epoch();
+                fresh = true;
+                self.unshown.shown();
+                self.first_frame = true;
+            } else {
+                failed = true;
+                if let Some(p) = picture.take() {
+                    self.handle_upload_failure(&p);
+                }
+            }
+        }
+        if failed {
+            picture = None;
+        }
+        let refresh_hz = self.active_refresh_hz();
+        if let Some(warp) = self.frame_warp.as_mut() {
+            if let Some(p) = &picture {
+                warp.picture(p.decoded.number, p.decoded.ready_us);
+            }
+            warp.set_refresh_hz(refresh_hz);
+            self.texture.warp = warp.draw();
+        }
+        self.needs_redraw = false;
+        // SAFETY: the presenting side's renderer, live on this thread, mid-frame.
+        unsafe { self.draw_picture(renderer, fresh, false) };
+        if let Some(state) = self.split.as_mut() {
+            if let Some(stale) = state.frame.take() {
+                // A frame drawn into a present that never told us how it went.
+                self.skipped_picture.get_or_insert(stale);
+            }
+            state.frame = picture;
+            state.begin_us = now;
+        }
+        true
+    }
+
+    /// The presenting side's last present, for the other side's [`Streaming::split_presented`]:
+    /// when it went out and came back, or None if the display refused it.
+    pub fn split_last_flip(&mut self) -> Option<Option<(u64, u64)>> {
+        self.split.as_mut().and_then(|state| state.last_flip.take())
+    }
+
+    /// After the present that carried this side's picture: counts it as shown, or keeps it to
+    /// show at the next present when the display refused that one.
+    pub fn split_presented(&mut self, flip: Option<(u64, u64)>) {
+        let Some(state) = self.split.as_mut() else {
+            return;
+        };
+        let Some(p) = state.frame.take() else {
+            return;
+        };
+        let begin_us = state.begin_us;
+        match flip {
+            Some((issued_us, returned_us)) => self.record_shown(
+                p,
+                Shown {
+                    begin_us,
+                    issued_us,
+                    returned_us,
+                    scan: None,
+                    flip: Default::default(),
+                    glass: Default::default(),
+                    to_glass: false,
+                    by_kms: false,
+                },
+            ),
+            None => self.skipped_picture = Some(p),
+        }
+    }
+}
+
+impl Streaming {
+    /// The bitrate split screen gives this side, as the share slider moves: asked of the PC at
+    /// once where it changes the bitrate during a stream, and kept for a reconnect either way.
+    pub fn set_split_bitrate(&mut self, kbps: u32) {
+        self.plan.settings.bitrate_kbps = kbps;
+        self.settings.bitrate_kbps = kbps;
+        if self.bitrate_kbps != kbps {
+            self.bitrate_kbps = kbps;
+            self.set_bitrate();
+        }
+    }
+
+    /// The other side ended: this one reconnects at the whole screen's size and bitrate
+    /// (`split_screen::survivor`), with every other setting as it streamed.
+    pub fn take_whole_screen(&mut self, width: u32, height: u32, kbps: u32) {
+        for settings in [&mut self.plan.settings, &mut self.settings] {
+            settings.width = width;
+            settings.height = height;
+            settings.native_scale = 100;
+            settings.bitrate_kbps = kbps;
+        }
+        self.plan.resume_bitrate_kbps = None;
+        self.set_split_view(None);
+        self.exit = Some(Exit::Reconnect);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_alone_fits_the_whole_window() {
+        assert_eq!(area(None, (1920, 1080)), ((0.0, 0.0), (1920, 1080)));
+        let empty = SplitState::default();
+        assert_eq!(area(Some(&empty), (1920, 1080)), ((0.0, 0.0), (1920, 1080)));
+    }
+
+    #[test]
+    fn a_side_fits_its_half() {
+        use nightjar_policy::split_screen::{Layout, side_rects};
+        let [_, second] = side_rects((3840, 2160), Layout::SideBySide);
+        let state = SplitState {
+            view: Some(SplitView {
+                area: view_rect(second),
+                pq_target: false,
+                other_draws_planes_direct: false,
+            }),
+            ..SplitState::default()
+        };
+        assert_eq!(
+            area(Some(&state), (3840, 2160)),
+            ((1924.0, 0.0), (1916, 2160))
+        );
+    }
+}

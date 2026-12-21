@@ -537,7 +537,8 @@ impl Streaming {
 
     /// Whether a display plane may still take the pictures (`kms_scanout`).
     pub(super) fn kms_usable(&self) -> bool {
-        if lut::gates_direct_paths(self.lut.is_active()) {
+        // Split screen draws both sides into the renderer's frame (`split`).
+        if lut::gates_direct_paths(self.lut.is_active()) || self.split.is_some() {
             return false;
         }
         #[cfg(target_os = "linux")]
@@ -550,7 +551,7 @@ impl Streaming {
     /// renderer, as before, with a notice the first time the planes give up.
     #[cfg(target_os = "linux")]
     pub(super) fn scan_out(&mut self, decoded: &pipeline::Decoded) -> bool {
-        if lut::gates_direct_paths(self.lut.is_active()) {
+        if lut::gates_direct_paths(self.lut.is_active()) || self.split.is_some() {
             return false;
         }
         let Some(kms) = self.kms.as_mut().filter(|kms| kms.usable()) else {

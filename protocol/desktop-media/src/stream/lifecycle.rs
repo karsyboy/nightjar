@@ -531,6 +531,7 @@ impl Streaming {
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
             lut: color_lut,
+            split: None,
         };
         streaming.report_keyboard_layout();
         streaming.query_quick_suspend();
