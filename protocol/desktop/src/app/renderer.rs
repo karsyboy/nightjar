@@ -1242,6 +1242,8 @@ impl App {
         }
         let planned = matches!(exit, Exit::User);
         self.end_stream(exit);
+        // A split screen side reconnecting: the side still playing takes the window back.
+        self.split_after_end();
         let reconnecting = self.attempts.is_connecting() || self.has_pending_device_reconnect();
         if let Some(auto) = self.autostream.as_mut()
             && !auto.stream_ended(planned, reconnecting)

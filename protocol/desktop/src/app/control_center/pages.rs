@@ -40,6 +40,8 @@ pub(super) struct Host<'a> {
     pub(super) screenshot_after_menu: &'a mut bool,
     /// Split screen's row (`ui::split_screen::show_section`), while both sides play.
     pub(super) split_card: Option<&'a ui::split_screen::CardView>,
+    /// The form for adding a second PC, on a stream that is not split.
+    pub(super) split_add: Option<&'a mut ui::split_screen::AddView>,
     /// What split screen's row asked for this frame.
     pub(super) split_action: &'a mut Option<ui::split_screen::CardAction>,
     /// The page to show from the next frame on.
@@ -1125,9 +1127,12 @@ impl Host<'_> {
             // The page is theirs alone: who waits to join and the guests show without a fold to open.
             "guests" => show_guests_section(ui, s),
             "split_screen" => {
-                if let Some(view) = self.split_card
-                    && let Some(action) = ui::split_screen::show_section(ui, view)
-                {
+                let action = match (self.split_card, self.split_add.as_deref_mut()) {
+                    (Some(view), _) => ui::split_screen::show_section(ui, view),
+                    (None, Some(add)) => ui::split_screen::show_add_section(ui, add),
+                    (None, None) => None,
+                };
+                if let Some(action) = action {
                     *self.split_action = Some(action);
                 }
             }

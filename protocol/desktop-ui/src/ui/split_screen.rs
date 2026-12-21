@@ -550,6 +550,102 @@ pub enum CardAction {
     Share(u8),
     /// End this side's stream; the other takes the whole screen.
     EndSide(Side),
+    /// Turn the stream into split screen's first side, with this PC's game on the second.
+    Add { host: u64, app: i32, layout: Layout },
+}
+
+/// A PC the Control Center can add as split screen's second side, with its games once read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddHost {
+    pub id: u64,
+    pub name: String,
+    pub games: Option<Vec<(i32, String)>>,
+}
+
+/// The Control Center's form for adding a second PC to a stream: the PCs, and what is chosen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddView {
+    pub hosts: Vec<AddHost>,
+    pub host: Option<u64>,
+    pub app: Option<i32>,
+    pub layout: Layout,
+}
+
+/// Draws the form for adding a second PC to the stream: the layout, a PC and a game.
+pub fn show_add_section(ui: &mut Ui, view: &mut AddView) -> Option<CardAction> {
+    use crate::glyphs::Icon as G;
+    use crate::menu_style;
+    if view.hosts.is_empty() {
+        menu_style::note(ui, tr("Split screen needs another paired PC."));
+        return None;
+    }
+    menu_style::note(
+        ui,
+        tr("Play a second PC's game beside this one: this stream keeps its half."),
+    );
+    menu_style::row(ui, G::Screen, tr("Layout"), |ui| {
+        Combo::from_id_salt("split-add-layout")
+            .selected_text(tr(layout_label(view.layout)))
+            .show_ui(ui, |ui| {
+                for layout in [Layout::SideBySide, Layout::TopBottom] {
+                    ui.selectable_value(&mut view.layout, layout, tr(layout_label(layout)));
+                }
+            })
+    });
+    let before = view.host;
+    menu_style::row(ui, G::Plus, tr("PC"), |ui| {
+        let shown = view
+            .host
+            .and_then(|id| view.hosts.iter().find(|h| h.id == id))
+            .map_or_else(|| tr("Pick a PC").to_owned(), |h| h.name.clone());
+        Combo::from_id_salt("split-add-pc")
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for host in &view.hosts {
+                    ui.selectable_value(&mut view.host, Some(host.id), &host.name);
+                }
+            })
+    });
+    if view.host != before {
+        view.app = None;
+    }
+    let games = view
+        .host
+        .and_then(|id| view.hosts.iter().find(|h| h.id == id))
+        .map(|h| h.games.clone());
+    match games {
+        Some(Some(games)) => {
+            menu_style::row(ui, G::Play, tr("Game"), |ui| {
+                let shown = view
+                    .app
+                    .and_then(|id| games.iter().find(|(g, _)| *g == id))
+                    .map_or_else(|| tr("Pick a game").to_owned(), |(_, name)| name.clone());
+                Combo::from_id_salt("split-add-game")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &games {
+                            ui.selectable_value(&mut view.app, Some(*id), name);
+                        }
+                    })
+            });
+        }
+        Some(None) => menu_style::note(ui, tr("Reading the PC's games…")),
+        None => {}
+    }
+    let ready = view.host.zip(view.app);
+    let start = ui
+        .add_enabled_ui(ready.is_some(), |ui| {
+            menu_style::action(ui, G::Plus, tr("Start split screen"), None)
+        })
+        .inner;
+    match ready {
+        Some((host, app)) if start.clicked() => Some(CardAction::Add {
+            host,
+            app,
+            layout: view.layout,
+        }),
+        _ => None,
+    }
 }
 
 /// Draws split screen's row in the Control Center.

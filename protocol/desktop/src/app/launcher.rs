@@ -793,6 +793,100 @@ impl App {
         }
     }
 
+    /// The start under way: a cancelled one's worker reaped, the worker's answer taken (the stream
+    /// begins, or the start failed), and a start that stopped answering ended. Returns whether
+    /// anything changed. The launcher's frame runs it, and so does a split screen frame while a
+    /// side starts beside the one playing (`app::split`).
+    pub(crate) fn poll_attempt(&mut self) -> bool {
+        // A cancelled start's worker may still be inside a call that cannot be stopped; it ends on
+        // its own, and a stream it makes late is stopped there.
+        let was_busy = self.attempts.is_busy();
+        self.attempts.reap();
+        if was_busy && !self.attempts.is_busy() && self.streaming.is_none() {
+            self.ui_feedback.resume_after_stream();
+        }
+        for ended in self.attempts.drain_teardowns() {
+            self.push_teardown(ended);
+        }
+        // The worker's answer comes first: one that arrives just as its deadline passes is a
+        // result, not silence (a start that keeps reporting stages moves its deadline, `poll`).
+        let mut answered = false;
+        if let Some(c) = self.attempts.current_mut() {
+            match c.poll() {
+                Ok(Some((session, facts))) => {
+                    answered = true;
+                    let connecting = self.attempts.take().expect("connecting");
+                    for ended in connecting.take_teardowns() {
+                        self.push_teardown(ended);
+                    }
+                    if decodes_on_device(connecting.plan())
+                        && !connecting.plan().device.holds(self.renderer_device())
+                    {
+                        // SDL made its Direct3D 11 device again while connecting (a driver reset):
+                        // the decoder's pictures are on the old device, which nothing draws.
+                        let why = connecting
+                            .plan()
+                            .device
+                            .removed_reason()
+                            .map_or(String::new(), |why| {
+                                format!(" (the old one was removed: {why})")
+                            });
+                        eprintln!(
+                            "nightjar: the renderer's Direct3D 11 device changed while connecting{why}; the stream ends"
+                        );
+                        self.push_teardown(stream::reap_session(session));
+                        self.attempt_failed(&connecting, tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned());
+                    } else {
+                        self.begin_stream(connecting, session, facts);
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(failed) => {
+                    answered = true;
+                    // A recovery that gave up may have set a session aside to stop: keep its
+                    // teardown before the attempt goes.
+                    for ended in self.attempts.drain_teardowns() {
+                        self.push_teardown(ended);
+                    }
+                    let gone = self.attempts.take();
+                    self.ui_feedback.resume_after_stream();
+                    match failed {
+                        ConnectFailed::Message(e) => match gone {
+                            Some(c) => self.attempt_failed(&c, e),
+                            None => self.launcher.message(tr("The stream could not start"), e),
+                        },
+                        ConnectFailed::ConfirmReplace(plan) => {
+                            if !self.open_play_game_running() {
+                                self.ask_replace(plan);
+                            }
+                        }
+                        ConnectFailed::Moved { host, app, device } => {
+                            self.show_moved(host, app, device)
+                        }
+                        ConnectFailed::PackedRefused(plan) => {
+                            self.restart_without_full_chroma(&plan)
+                        }
+                    }
+                }
+            }
+        }
+        if !answered && self.attempts.overdue(Instant::now()) {
+            answered = true;
+            // The worker stopped answering (a decoder made or a device created while the driver
+            // resets): the screen ends the attempt and says so instead of waiting for ever.
+            let connecting = self.attempts.take().expect("an overdue start");
+            eprintln!(
+                "nightjar: the start did not answer within {} s; the attempt ends",
+                stream::CONNECT_TIMEOUT.as_secs()
+            );
+            self.attempt_failed(&connecting, stream::connect_timeout_text());
+            self.attempts.end(connecting);
+            self.ui_feedback.resume_after_stream();
+        }
+        answered
+    }
+
     pub(crate) fn launcher_frame(&mut self) {
         let mut state_changed = false;
         // Ending attempts that their workers let go of since the last frame (a stuck one stays):
@@ -1503,93 +1597,12 @@ impl App {
         if had_second_screen != self.second_screen.is_some() {
             state_changed = true;
         }
-        // A cancelled start's worker may still be inside a call that cannot be stopped; it ends on
-        // its own, and a stream it makes late is stopped there.
-        let was_busy = self.attempts.is_busy();
-        self.attempts.reap();
-        if was_busy && !self.attempts.is_busy() && self.streaming.is_none() {
-            self.ui_feedback.resume_after_stream();
+        let was_streaming = self.streaming.is_some();
+        state_changed |= self.poll_attempt();
+        // A stream began: its first frame is the stream's, not the launcher's.
+        if !was_streaming && self.streaming.is_some() {
+            return;
         }
-        for ended in self.attempts.drain_teardowns() {
-            self.push_teardown(ended);
-        }
-        // The worker's answer comes first: one that arrives just as its deadline passes is a
-        // result, not silence (a start that keeps reporting stages moves its deadline, `poll`).
-        let mut answered = false;
-        if let Some(c) = self.attempts.current_mut() {
-            match c.poll() {
-                Ok(Some((session, facts))) => {
-                    answered = true;
-                    let connecting = self.attempts.take().expect("connecting");
-                    for ended in connecting.take_teardowns() {
-                        self.push_teardown(ended);
-                    }
-                    if decodes_on_device(connecting.plan())
-                        && !connecting.plan().device.holds(self.renderer_device())
-                    {
-                        // SDL made its Direct3D 11 device again while connecting (a driver reset):
-                        // the decoder's pictures are on the old device, which nothing draws.
-                        let why = connecting
-                            .plan()
-                            .device
-                            .removed_reason()
-                            .map_or(String::new(), |why| {
-                                format!(" (the old one was removed: {why})")
-                            });
-                        eprintln!(
-                            "nightjar: the renderer's Direct3D 11 device changed while connecting{why}; the stream ends"
-                        );
-                        self.push_teardown(stream::reap_session(session));
-                        self.attempt_failed(&connecting, tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned());
-                    } else {
-                        self.begin_stream(connecting, session, facts);
-                        return;
-                    }
-                }
-                Ok(None) => {}
-                Err(failed) => {
-                    answered = true;
-                    // A recovery that gave up may have set a session aside to stop: keep its
-                    // teardown before the attempt goes.
-                    for ended in self.attempts.drain_teardowns() {
-                        self.push_teardown(ended);
-                    }
-                    let gone = self.attempts.take();
-                    self.ui_feedback.resume_after_stream();
-                    match failed {
-                        ConnectFailed::Message(e) => match gone {
-                            Some(c) => self.attempt_failed(&c, e),
-                            None => self.launcher.message(tr("The stream could not start"), e),
-                        },
-                        ConnectFailed::ConfirmReplace(plan) => {
-                            if !self.open_play_game_running() {
-                                self.ask_replace(plan);
-                            }
-                        }
-                        ConnectFailed::Moved { host, app, device } => {
-                            self.show_moved(host, app, device)
-                        }
-                        ConnectFailed::PackedRefused(plan) => {
-                            self.restart_without_full_chroma(&plan)
-                        }
-                    }
-                }
-            }
-        }
-        if !answered && self.attempts.overdue(Instant::now()) {
-            state_changed = true;
-            // The worker stopped answering (a decoder made or a device created while the driver
-            // resets): the screen ends the attempt and says so instead of waiting for ever.
-            let connecting = self.attempts.take().expect("an overdue start");
-            eprintln!(
-                "nightjar: the start did not answer within {} s; the attempt ends",
-                stream::CONNECT_TIMEOUT.as_secs()
-            );
-            self.attempt_failed(&connecting, stream::connect_timeout_text());
-            self.attempts.end(connecting);
-            self.ui_feedback.resume_after_stream();
-        }
-        state_changed |= answered;
 
         // Outside the frame: egui can run it twice, and the answer comes only once.
         if let Some(part) = self.updates.step() {

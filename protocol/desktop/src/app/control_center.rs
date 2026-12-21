@@ -191,7 +191,7 @@ fn dock_now(
         usb: s.usb.is_some() || s.usb_refused.is_some(),
         controller_settings: !s.closes_app,
         guests: s.guests.shown(),
-        split_screen: overlay.split_card.is_some(),
+        split_screen: overlay.split_card.is_some() || overlay.split_add.is_some(),
         suspend: s.quick_suspend.tile(),
         dvr: s
             .dvr_menu()
@@ -395,6 +395,7 @@ pub(crate) fn show(
         monitor_switch: &mut overlay.monitor_switch,
         screenshot_after_menu: &mut overlay.screenshot_after_menu,
         split_card: overlay.split_card.as_ref(),
+        split_add: overlay.split_add.as_mut(),
         split_action: &mut overlay.split_action,
         next: None,
         select: None,

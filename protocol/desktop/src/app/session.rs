@@ -15,6 +15,8 @@ impl App {
         session: nightjar_core::session::Session,
         facts: stream::Facts,
     ) {
+        // Split screen: the side playing beside this start steps aside for it.
+        self.split_park_for(&connecting.settings);
         // Drop the previous stream's handle first: on macOS its observers must be gone
         // before the new ones install, or the old tokens are overwritten and lost.
         drop(self.session_lock.take());
@@ -1456,6 +1458,7 @@ impl App {
                 switch_overlay_target(gui_overlay, main_renderer, renderer, gui, overlay);
             // In a video-only frame on a PQ output the overlay's meshes write PQ themselves.
             gui.set_window_state(s.ui_state(renderer));
+            let other = split_other.as_deref();
             if let Some(ref lent) = lent_pads {
                 shortcuts_changed = draw_overlay(
                     gui,
@@ -1465,10 +1468,19 @@ impl App {
                     overlay,
                     &mut lent.pads(),
                     shortcuts,
+                    other,
                 );
             } else {
-                shortcuts_changed =
-                    draw_overlay(gui, window, renderer, s, overlay, local_pads, shortcuts);
+                shortcuts_changed = draw_overlay(
+                    gui,
+                    window,
+                    renderer,
+                    s,
+                    overlay,
+                    local_pads,
+                    shortcuts,
+                    other,
+                );
             }
             gui.set_window_state(std::ptr::null_mut());
             // Complete screenshots and MCP frame captures ONLY from a readable composited video

@@ -251,6 +251,19 @@ impl Streaming {
         }
     }
 
+    /// Split screen began beside this stream: it reconnects in its half, at its share of the
+    /// bitrate, with every other setting as it streamed.
+    pub fn take_split_size(&mut self, width: u32, height: u32, kbps: u32) {
+        for settings in [&mut self.plan.settings, &mut self.settings] {
+            settings.width = width;
+            settings.height = height;
+            settings.native_scale = 100;
+            settings.bitrate_kbps = kbps;
+        }
+        self.plan.resume_bitrate_kbps = None;
+        self.exit = Some(Exit::Reconnect);
+    }
+
     /// The other side ended: this one reconnects at the whole screen's size and bitrate
     /// (`split_screen::survivor`), with every other setting as it streamed.
     pub fn take_whole_screen(&mut self, width: u32, height: u32, kbps: u32) {

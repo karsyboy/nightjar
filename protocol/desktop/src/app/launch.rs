@@ -889,7 +889,8 @@ impl App {
         // Sharper colored text without the GPU renderer starts without it (`full_chroma::decide`), as
         // on a decoder without it; anything else that needs the renderer refuses the stream.
         self.kms_notes.clear();
-        self.switch_for_stream(&settings);
+        // Split screen: the first side's start makes the renderer for what either side needs.
+        self.switch_for_stream(&self.split_renderer_settings(&settings));
         // Linux and macOS (unix): check whether the SDL_GPU renderer is available for requested stream features.
         #[cfg(unix)]
         let packed_without_gpu = {
@@ -1184,7 +1185,7 @@ impl App {
         // decoder budget), re-evaluate renderer selection so macOS switches back from `"gpu"`
         // to `"metal"` and keeps zero-copy VideoToolbox (`macos_vt_direct`).
         if packed_modes == 0 && !settings.prefer_yuv444 {
-            self.switch_for_stream(&settings);
+            self.switch_for_stream(&self.split_renderer_settings(&settings));
         }
         // Packed full chroma checks its own formats (`stream::packed444::decode_all`, drawn and
         // read back on this thread) and offers the plain ones whatever the decoder check found.
