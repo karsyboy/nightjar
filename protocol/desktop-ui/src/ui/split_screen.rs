@@ -1,6 +1,6 @@
 //! Split screen's setup page and its screen selector (`docs/split-screen.md`): a PC and a game for
-//! each side, how the screen is cut, the layout profile whose resolution, frame rate and bitrate
-//! the sides share, the bitrate share, and each side's profile, sound output and microphone.
+//! each side, how the screen is cut, the whole screen's resolution and bitrate, which the sides
+//! share, the bitrate share, and each side's profile, sound output and microphone.
 //! The page only draws and returns [`Command::StartSplit`]; the app starts the streams.
 
 use super::*;
@@ -27,9 +27,11 @@ pub struct SplitSetup {
     pub layout: Layout,
     /// The first side's share of the bitrate, in percent.
     pub share: u8,
-    /// The profile whose resolution, frame rate and bitrate the sides share; None: the main
-    /// settings.
-    pub layout_profile: Option<u64>,
+    /// The whole screen's resolution, which each side streams half of; None: the screen's own.
+    pub resolution: Option<(u32, u32)>,
+    /// The whole screen's bitrate in Kbps, which the sides share; 0: Automatic, what a stream of
+    /// the whole screen would start at.
+    pub bitrate_kbps: u32,
     pub sides: [SideSetup; 2],
 }
 
@@ -49,7 +51,8 @@ pub struct SideDraft {
 pub struct SplitDraft {
     pub layout: Layout,
     pub share: u8,
-    pub layout_profile: Option<u64>,
+    pub resolution: Option<(u32, u32)>,
+    pub bitrate_kbps: u32,
     pub sides: [SideDraft; 2],
 }
 
@@ -58,7 +61,8 @@ impl Default for SplitDraft {
         Self {
             layout: Layout::SideBySide,
             share: SHARE_EVEN,
-            layout_profile: None,
+            resolution: None,
+            bitrate_kbps: 0,
             sides: Default::default(),
         }
     }
@@ -85,7 +89,8 @@ impl SplitDraft {
         Ok(SplitSetup {
             layout: self.layout,
             share: policy::normalize_share(self.share),
-            layout_profile: self.layout_profile,
+            resolution: self.resolution,
+            bitrate_kbps: self.bitrate_kbps,
             sides: [side(&self.sides[0])?, side(&self.sides[1])?],
         })
     }
@@ -100,6 +105,18 @@ impl SplitDraft {
                 side.host = paired.get(index).copied();
             }
         }
+    }
+}
+
+/// The resolutions the page offers for the whole screen, after the screen's own.
+pub const RESOLUTIONS: [(u32, u32); 4] = [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)];
+
+/// The bitrate's words: Automatic, or Mbps.
+pub fn bitrate_label(kbps: u32) -> String {
+    if kbps == 0 {
+        tr("Automatic").to_owned()
+    } else {
+        format!("{} Mbps", kbps / 1000)
     }
 }
 
@@ -145,7 +162,7 @@ impl Launcher {
         self.split_draft.fill_hosts(&ids);
         ui.label(
             RichText::new(tr(
-                "Two games from two PCs on one screen. Each side streams half of the layout profile's resolution at its frame rate, and the sides share its bitrate.",
+                "Two games from two PCs on one screen. Each side streams half of the resolution chosen here and a share of the bitrate.",
             ))
             .font(regular(text::BODY))
             .color(ON_SURFACE_VARIANT),
@@ -192,17 +209,26 @@ impl Launcher {
                     .response
             },
         );
+        let screen = self.display;
         row(
             ui,
-            "Layout profile",
-            "Its resolution, frame rate and bitrate are the whole screen's, shared by both sides.",
+            "Resolution",
+            "The whole screen's: each side streams half of it.",
             |ui| {
-                Combo::from_id_salt("split-layout-profile")
-                    .selected_text(profile_name(draft.layout_profile, "Main settings"))
+                let label = |r: Option<(u32, u32)>| match r {
+                    None => trf("Screen's own ({}×{})", &[&screen.width, &screen.height]),
+                    Some((w, h)) => format!("{w}×{h}"),
+                };
+                Combo::from_id_salt("split-resolution")
+                    .selected_text(label(draft.resolution))
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.layout_profile, None, tr("Main settings"));
-                        for (id, name) in &profiles {
-                            ui.selectable_value(&mut draft.layout_profile, Some(*id), name);
+                        ui.selectable_value(&mut draft.resolution, None, label(None));
+                        for size in RESOLUTIONS {
+                            ui.selectable_value(
+                                &mut draft.resolution,
+                                Some(size),
+                                label(Some(size)),
+                            );
                         }
                     })
                     .response
@@ -210,8 +236,32 @@ impl Launcher {
         );
         row(
             ui,
+            "Bitrate",
+            "The whole screen's, shared by both sides. Automatic gives what a stream of the whole screen would start at.",
+            |ui| {
+                let mut mbps = draft.bitrate_kbps / 1000;
+                let response = ui.add(
+                    egui::DragValue::new(&mut mbps)
+                        .range(0..=2000)
+                        .speed(5.0)
+                        .custom_formatter(|v, _| bitrate_label((v as u32) * 1000))
+                        .custom_parser(|text| {
+                            let text = text.trim().trim_end_matches("Mbps").trim();
+                            if text.eq_ignore_ascii_case(tr("Automatic")) {
+                                Some(0.0)
+                            } else {
+                                text.parse::<f64>().ok()
+                            }
+                        }),
+                );
+                draft.bitrate_kbps = mbps * 1000;
+                response
+            },
+        );
+        row(
+            ui,
             "Bitrate share",
-            "How the layout profile's bitrate is shared. It can change during the stream.",
+            "How the bitrate is shared between the sides. It can change during the stream.",
             |ui| {
                 ui.vertical(|ui| {
                     ui.label(
@@ -295,7 +345,7 @@ impl Launcher {
             row(
                 ui,
                 "Profile",
-                "This PC's settings for everything but the resolution, frame rate and bitrate.",
+                "This PC's settings, its frame rate too, for everything but the resolution and bitrate.",
                 |ui| {
                     Combo::from_id_salt(("split-profile", salt))
                         .selected_text(profile_name(d.profile, "Profile in use"))

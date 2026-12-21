@@ -1,9 +1,9 @@
 //! Split screen, the same on both clients: two streams from two different PCs share one screen,
 //! side by side or one above the other (`docs/split-screen.md`).
 //!
-//! One profile, the layout profile, gives the size, rate and bitrate of the whole screen. Each
-//! side streams half of that size at the same rate, and the bitrate is shared between the sides
-//! by a share the player picks. Each side keeps every other setting from its own PC's profile,
+//! Split screen has a resolution and a bitrate of its own, the whole screen's. Each side streams
+//! half of that resolution, and the bitrate is shared between the sides by a share the player
+//! picks. Each side keeps every other setting, its frame rate too, from its own PC's profile,
 //! and its own sound output and microphone. Each controller, and the keyboard and mouse
 //! together, belong to one side. When one side ends, the other takes the whole screen.
 //!
@@ -209,8 +209,8 @@ pub fn normalize_share(percent: u8) -> u8 {
     (steps * u32::from(SHARE_STEP)) as u8
 }
 
-/// The whole screen's bitrate: the layout profile's own, or, when it lets the app pick (0), what
-/// a stream of the whole screen's size and rate starts at.
+/// The whole screen's bitrate: the one chosen for split screen, or, when it is Automatic (0),
+/// what a stream of the whole screen's size and rate starts at.
 pub fn total_kbps(profile_kbps: u32, full: (u32, u32), fps: u32) -> u32 {
     if profile_kbps > 0 {
         profile_kbps
@@ -236,8 +236,8 @@ pub struct SideStream {
     pub bitrate_kbps: u32,
 }
 
-/// Both sides' streams for a whole screen of `full` pixels (the layout profile's resolution, or
-/// the screen's own when it names none) at `fps`, with the layout profile's bitrate.
+/// Both sides' streams for a whole screen of `full` pixels (split screen's resolution, or the
+/// screen's own) at `fps`, with split screen's bitrate (0: Automatic).
 pub fn plan(
     full: (u32, u32),
     fps: u32,
@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn a_layout_profile_without_a_bitrate_uses_the_whole_screens_default() {
+    fn an_automatic_bitrate_is_the_whole_screens_default() {
         let full = (1920, 1080);
         assert_eq!(
             total_kbps(0, full, 60),

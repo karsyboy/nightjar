@@ -19,9 +19,10 @@
 //! paired or cannot be reached, and 1 when the app list cannot be read ([`run_list`]).
 //!
 //! `nightjar --host <pc> --app <game> --split-host <pc> --split-app <game> [--split-layout
-//! side-by-side|top-bottom] [--split-share <percent>] [--split-profile <name>]` starts split screen
-//! (`app::split`): the first game on the left (or top), the second on the right (or bottom), each
-//! from its own PC, sharing the layout profile's resolution, frame rate and bitrate
+//! side-by-side|top-bottom] [--split-share <percent>] [--split-resolution <W>x<H>]
+//! [--split-bitrate <Kbps>]` starts split screen (`app::split`): the first game on the left (or
+//! top), the second on the right (or bottom), each from its own PC, each streaming half of the
+//! resolution (the screen's own without one) and a share of the bitrate (Automatic without one)
 //! ([`SplitTarget`]).
 //!
 //! `nightjar <pairing link>` is how the system opens a `rubylight:` link (see `link_channel`).
@@ -50,7 +51,7 @@ pub use wake_relay::WakeRelay;
 #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub use wake_relay::run as run_wake_relay;
 
-pub const USAGE: &str = "usage: nightjar [--kms | --no-kms] [--disable-ui-gamepad] [--version | --host <name|uuid> [--app <name|uuid>] [--split-host <name|uuid> --split-app <name|uuid> [--split-layout side-by-side|top-bottom] [--split-share <percent>] [--split-profile <name>]] [--quit-on-exit] [stream options] | [stream options] stream <host> <app> | list <host> [--verbose] | wake-relay [--name <name>] [--enroll] | wake-relay --leave | <pairing link>]
+pub const USAGE: &str = "usage: nightjar [--kms | --no-kms] [--disable-ui-gamepad] [--version | --host <name|uuid> [--app <name|uuid>] [--split-host <name|uuid> --split-app <name|uuid> [--split-layout side-by-side|top-bottom] [--split-share <percent>] [--split-resolution <W>x<H>] [--split-bitrate <Kbps>]] [--quit-on-exit] [stream options] | [stream options] stream <host> <app> | list <host> [--verbose] | wake-relay [--name <name>] [--enroll] | wake-relay --leave | <pairing link>]
 stream options, as moonlight-qt's: --resolution <W>x<H>, --720, --1080, --1440, --4K, --fps <n>, --bitrate <Kbps>,
   --packet-size <bytes>, --video-codec auto|H.264|HEVC|AV1, --video-decoder auto|software|hardware, --audio-config stereo|5.1-surround|7.1-surround,
   --display-mode fullscreen|windowed|borderless, --capture-system-keys never|fullscreen|always, and these with their --no- forms:
@@ -101,14 +102,16 @@ pub struct Launch {
 }
 
 /// Split screen from the command line: the second side's PC and game, how the screen is cut, the
-/// first side's share of the bitrate, and the layout profile by name (None: the main settings).
+/// first side's share of the bitrate, and the whole screen's resolution (None: the screen's own)
+/// and bitrate (0: Automatic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitTarget {
     pub host: String,
     pub app: String,
     pub layout: nightjar_policy::split_screen::Layout,
     pub share: u8,
-    pub profile: Option<String>,
+    pub resolution: Option<(u32, u32)>,
+    pub bitrate_kbps: u32,
 }
 
 /// moonlight-qt's stream options (its `app/cli/commandlineparser.cpp`), as given: None leaves the
@@ -469,8 +472,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
     let mut app = None;
     let mut quit_on_exit = false;
     let mut options = StreamOptions::default();
-    let (mut split_host, mut split_app, mut split_layout, mut split_share, mut split_profile) =
-        (None, None, None, None, None);
+    let mut split = SplitFlags::default();
     // moonlight-qt's `stream <host> <app>` or `list <host>`, as its words come.
     let mut words: Vec<String> = Vec::new();
     // `list`'s own options.
@@ -540,14 +542,15 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
                 }
             }
             "--split-host" | "--split-app" | "--split-layout" | "--split-share"
-            | "--split-profile" => {
+            | "--split-resolution" | "--split-bitrate" => {
                 let value = value_of(inline)?;
                 let slot = match flag.as_str() {
-                    "--split-host" => &mut split_host,
-                    "--split-app" => &mut split_app,
-                    "--split-layout" => &mut split_layout,
-                    "--split-share" => &mut split_share,
-                    _ => &mut split_profile,
+                    "--split-host" => &mut split.host,
+                    "--split-app" => &mut split.app,
+                    "--split-layout" => &mut split.layout,
+                    "--split-share" => &mut split.share,
+                    "--split-resolution" => &mut split.resolution,
+                    _ => &mut split.bitrate,
                 };
                 if slot.replace(value).is_some() {
                     return Err(format!("{flag} is given twice"));
@@ -639,14 +642,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
         // moonlight-qt closes when the stream it started from the command line ends.
         (host, app, quit_on_exit) = (Some(stream_host), Some(stream_app), true);
     }
-    let split = split_target(
-        split_host,
-        split_app,
-        split_layout,
-        split_share,
-        split_profile,
-        app.is_some(),
-    )?;
+    let split = split_target(split, app.is_some())?;
     match host {
         Some(host) => Ok(Parsed::Launch(Launch {
             host,
@@ -664,24 +660,37 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
     }
 }
 
-/// Reads the split screen flags: none of them, or the second PC and game with the rest optional.
-fn split_target(
+/// The split screen flags as given.
+#[derive(Default)]
+struct SplitFlags {
     host: Option<String>,
     app: Option<String>,
     layout: Option<String>,
     share: Option<String>,
-    profile: Option<String>,
-    first_app: bool,
-) -> Result<Option<SplitTarget>, String> {
+    resolution: Option<String>,
+    bitrate: Option<String>,
+}
+
+/// Reads the split screen flags: none of them, or the second PC and game with the rest optional.
+fn split_target(flags: SplitFlags, first_app: bool) -> Result<Option<SplitTarget>, String> {
     use nightjar_policy::split_screen::{
         Layout, SHARE_EVEN, SHARE_MAX, SHARE_MIN, normalize_share,
     };
+    let SplitFlags {
+        host,
+        app,
+        layout,
+        share,
+        resolution,
+        bitrate,
+    } = flags;
     let (Some(host), Some(app)) = (host.clone(), app.clone()) else {
         if host.is_some()
             || app.is_some()
             || layout.is_some()
             || share.is_some()
-            || profile.is_some()
+            || resolution.is_some()
+            || bitrate.is_some()
         {
             return Err("split screen needs both --split-host and --split-app".into());
         }
@@ -712,12 +721,33 @@ fn split_target(
             normalize_share(percent)
         }
     };
+    let resolution = match resolution {
+        None => None,
+        Some(text) => {
+            let size = text
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+                .filter(|&(w, h): &(u32, u32)| w >= 320 && h >= 240 && w <= 16384 && h <= 16384);
+            Some(size.ok_or_else(|| {
+                format!("--split-resolution takes a size such as 3840x2160, not {text}")
+            })?)
+        }
+    };
+    let bitrate_kbps = match bitrate {
+        None => 0,
+        Some(text) => text
+            .parse::<u32>()
+            .ok()
+            .filter(|&kbps| kbps <= nightjar_policy::bitrate::MAX_BITRATE_KBPS)
+            .ok_or_else(|| format!("--split-bitrate takes Kbps such as 150000, not {text}"))?,
+    };
     Ok(Some(SplitTarget {
         host,
         app,
         layout,
         share,
-        profile,
+        resolution,
+        bitrate_kbps,
     }))
 }
 

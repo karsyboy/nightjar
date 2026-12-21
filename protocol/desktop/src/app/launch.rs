@@ -261,20 +261,6 @@ impl App {
                     let target = cli.launch.split.clone().expect("split screen flags");
                     cli.split_first = None;
                     cli.split_second = None;
-                    let layout_profile = target.profile.as_deref().and_then(|name| {
-                        self.launcher
-                            .profiles
-                            .entries
-                            .iter()
-                            .find(|p| p.name.eq_ignore_ascii_case(name))
-                            .map(|p| p.id)
-                    });
-                    if target.profile.is_some() && layout_profile.is_none() {
-                        eprintln!(
-                            "nightjar: split screen: no profile named {}; the main settings give the layout",
-                            target.profile.as_deref().unwrap_or_default()
-                        );
-                    }
                     let side = |host, app| SideSetup {
                         host,
                         app,
@@ -285,7 +271,8 @@ impl App {
                     let setup = SplitSetup {
                         layout: target.layout,
                         share: target.share,
-                        layout_profile,
+                        resolution: target.resolution,
+                        bitrate_kbps: target.bitrate_kbps,
                         sides: [side(first.0, first.1), side(host, app)],
                     };
                     if let Err(why) = self.start_split(setup) {

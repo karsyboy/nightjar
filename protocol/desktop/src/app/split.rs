@@ -22,8 +22,12 @@ pub(crate) use nightjar_desktop_ui::ui::split_screen::{SideSetup, SplitSetup};
 /// Split screen while it runs.
 pub(crate) struct SplitScreen {
     pub setup: SplitSetup,
-    /// The whole screen's width, height, frame rate and bitrate, from the layout profile.
-    pub full: (u32, u32, u32, u32),
+    /// The whole screen's width and height: split screen's resolution, or the screen's own.
+    pub full: (u32, u32),
+    /// Each side's whole-screen bitrate, which its share is taken from: the one chosen, or what a
+    /// stream of the whole screen starts at with that side's frame rate and codec. Kept from its
+    /// start (`apply_split_side`).
+    totals: std::cell::Cell<[u32; 2]>,
     pub assignments: Assignments,
     /// The side `App::streaming` streams and `App::pads` plays.
     pub current: Side,
@@ -48,10 +52,14 @@ impl SplitScreen {
         &self.setup.sides[side.index()]
     }
 
-    /// Each side's stream size, rate and bitrate.
-    pub(crate) fn plan(&self) -> [policy::SideStream; 2] {
-        let (w, h, fps, kbps) = self.full;
-        policy::plan((w, h), fps, kbps, self.setup.layout, self.setup.share)
+    /// A side's stream size.
+    pub(crate) fn side_size(&self) -> (u32, u32) {
+        policy::side_size(self.full, self.setup.layout)
+    }
+
+    /// A side's share of its whole-screen bitrate.
+    pub(crate) fn side_kbps(&self, side: Side) -> u32 {
+        policy::side_kbps(self.totals.get()[side.index()], self.setup.share)[side.index()]
     }
 
     /// The other side's stream, while it plays.
@@ -146,15 +154,19 @@ impl App {
             return Err("A stream is already starting.");
         }
         setup.share = policy::normalize_share(setup.share);
-        let layout = self.split_layout_settings(setup.layout_profile);
-        let full = stream::stream_mode(&layout, stream_display_of(self.window));
+        let full = setup.resolution.unwrap_or_else(|| {
+            let display = stream_display_of(self.window);
+            (display.width, display.height)
+        });
         eprintln!(
-            "nightjar: split screen {} at {}x{}@{} and {} kbps, {}% to the first side",
+            "nightjar: split screen {} at {}x{} and {}, {}% to the first side",
             setup.layout.key(),
             full.0,
             full.1,
-            full.2,
-            full.3,
+            match setup.bitrate_kbps {
+                0 => "an automatic bitrate".to_owned(),
+                kbps => format!("{kbps} kbps"),
+            },
             setup.share
         );
         let mut assignments = Assignments::new();
@@ -169,6 +181,7 @@ impl App {
         self.split = Some(SplitScreen {
             setup,
             full,
+            totals: Default::default(),
             assignments,
             current: Side::First,
             other: None,
@@ -182,8 +195,8 @@ impl App {
         Ok(())
     }
 
-    /// The layout profile's settings: the main settings with it applied.
-    fn split_layout_settings(&self, profile: Option<u64>) -> config::Settings {
+    /// A profile's settings: the main settings with it applied.
+    fn split_profile_settings(&self, profile: Option<u64>) -> config::Settings {
         let profiles = &self.launcher.profiles;
         match profile.and_then(|id| profiles.entries.iter().find(|p| p.id == id)) {
             Some(p) => p.settings.apply(&self.launcher.settings),
@@ -216,11 +229,11 @@ impl App {
         let side = split.starting?;
         let setup = split.side(side);
         (setup.host == host_id && setup.profile.is_some())
-            .then(|| self.split_layout_settings(setup.profile))
+            .then(|| self.split_profile_settings(setup.profile))
     }
 
-    /// A split screen side's start: its half of the screen, its share of the bitrate, the frame
-    /// rate of the whole, and its own sound output and microphone.
+    /// A split screen side's start: its half of the screen, its share of the bitrate, and its own
+    /// sound output and microphone. Its frame rate and every other setting stay its own.
     pub(crate) fn apply_split_side(&self, host_id: u64, settings: &mut config::Settings) {
         let Some(split) = self.split.as_ref() else {
             return;
@@ -232,12 +245,21 @@ impl App {
         if setup.host != host_id {
             return;
         }
-        let stream = split.plan()[side.index()];
-        settings.width = stream.width;
-        settings.height = stream.height;
+        // The whole screen at this side's frame rate and codec gives the bitrate it takes a share of.
+        let mut whole = settings.clone();
+        (whole.width, whole.height) = split.full;
+        whole.native_scale = 100;
+        whole.bitrate_kbps = split.setup.bitrate_kbps;
+        let (_, _, fps, total) = stream::stream_mode(&whole, stream_display_of(self.window));
+        let mut totals = split.totals.get();
+        totals[side.index()] = total;
+        split.totals.set(totals);
+        let (width, height) = split.side_size();
+        let kbps = split.side_kbps(side);
+        settings.width = width;
+        settings.height = height;
         settings.native_scale = 100;
-        settings.fps = stream.fps;
-        settings.bitrate_kbps = stream.bitrate_kbps;
+        settings.bitrate_kbps = kbps;
         settings.audio_output_device.clone_from(&setup.audio_output);
         settings.mic_input_device.clone_from(&setup.microphone);
         // Both sides share the window: neither takes it to another mode or monitor of its own.
@@ -245,10 +267,10 @@ impl App {
         eprintln!(
             "nightjar: split screen: the {} side streams {}x{}@{} at {} kbps",
             side.label(split.setup.layout).to_lowercase(),
-            stream.width,
-            stream.height,
-            stream.fps,
-            stream.bitrate_kbps
+            width,
+            height,
+            fps,
+            kbps
         );
     }
 
@@ -499,13 +521,13 @@ impl App {
             return;
         }
         split.setup.share = share;
-        let plan = split.plan();
         let (current, other) = (split.current, split.current.other());
+        let (current_kbps, other_kbps) = (split.side_kbps(current), split.side_kbps(other));
         if let Some(s) = split.other_mut() {
-            s.set_split_bitrate(plan[other.index()].bitrate_kbps);
+            s.set_split_bitrate(other_kbps);
         }
         if let Some((s, _)) = self.streaming.as_mut() {
-            s.set_split_bitrate(plan[current.index()].bitrate_kbps);
+            s.set_split_bitrate(current_kbps);
         }
     }
 
@@ -870,8 +892,9 @@ impl App {
         let Some(split) = self.split.take() else {
             return;
         };
-        let (w, h, fps, kbps) = split.full;
-        let whole = policy::survivor((w, h), fps, kbps);
+        let (w, h) = split.full;
+        let total = split.totals.get()[split.current.index()];
+        let whole = policy::survivor((w, h), 0, total);
         let Some((survivor, _)) = self.streaming.as_mut() else {
             return;
         };
