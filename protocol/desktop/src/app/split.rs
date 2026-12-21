@@ -1292,6 +1292,8 @@ pub(crate) fn split_views<'a>(
     // SAFETY: a live renderer.
     unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
     let rects = split.rects((w, h));
+    // Display planes (KMS): the side that presents holds them, for both sides.
+    presenting.set_split_planes(renderer, Some((split.setup.layout, split.current)));
     if split.starting.is_some() && split.other.is_none() {
         // The side playing keeps its half while the other starts.
         presenting.set_split_view(Some(stream::split::SplitView {
@@ -1311,6 +1313,8 @@ pub(crate) fn split_views<'a>(
         other, other_pads, ..
     } = split;
     let (other, _) = other.as_mut()?;
+    // The side that does not present lets go of any planes it held before the other takes them.
+    other.set_split_planes(renderer, None);
     presenting.set_split_view(Some(stream::split::SplitView {
         area: stream::split::view_rect(rects[current.index()]),
         pq_target: false,
@@ -1325,8 +1329,9 @@ pub(crate) fn split_views<'a>(
         presents: false,
         clock: presenting.split_clock(),
     }));
-    // A picture due on either side makes the frame.
-    if other.split_due(nightjar_core::session::now_us()) {
+    // On display planes the other side's picture goes on its own plane in the presenting side's
+    // commit; else a picture due on either side makes the frame the renderer draws both into.
+    if !presenting.split_planes_peer(other) && other.split_due(nightjar_core::session::now_us()) {
         presenting.needs_redraw = true;
     }
     Some((other, other_pads))

@@ -49,6 +49,30 @@ pub(super) struct SplitState {
     /// The presenting side's last present: when it went out and came back, or None if it was
     /// refused (the last one still waited for the display).
     pub(super) last_flip: Option<Option<(u64, u64)>>,
+    /// Display planes (KMS): how the screen is cut and this side's half, while this side presents
+    /// and its planes may hold both sides (`kms_scanout::SplitWish`).
+    pub(super) planes: Option<(
+        nightjar_policy::split_screen::Layout,
+        nightjar_policy::split_screen::Side,
+    )>,
+}
+
+/// A side's half of the CRTC of `area`, with its picture fitted into it as `viewport` fits a
+/// picture into a screen: the planes' viewport for a split screen side.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn half_viewport(
+    picture: (i32, i32),
+    area: (i32, i32),
+    (layout, side): (
+        nightjar_policy::split_screen::Layout,
+        nightjar_policy::split_screen::Side,
+    ),
+    scaling: config::VideoScaling,
+    top: bool,
+) -> (f32, f32, f32, f32) {
+    let r = nightjar_policy::split_screen::side_rects(area, layout)[side.index()];
+    let v = viewport(picture, (r.w, r.h), scaling, top);
+    (v.x + r.x as f32, v.y + r.y as f32, v.w, v.h)
 }
 
 /// Where a stream's picture fits in an `output` of the window's size: the whole window, or the
@@ -74,6 +98,112 @@ pub fn view_rect(rect: nightjar_policy::split_screen::Rect) -> SDL_FRect {
 }
 
 impl Streaming {
+    /// Split screen on display planes (KMS): this side presents in its half (`layout`, `side`)
+    /// and its planes may take the other side's pictures too; None for a side that does not
+    /// present, or a stream alone. Planes held for another arrangement let the display go, and
+    /// the renderer draws until the next picture takes them again.
+    pub fn set_split_planes(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        planes: Option<(
+            nightjar_policy::split_screen::Layout,
+            nightjar_policy::split_screen::Side,
+        )>,
+    ) {
+        if let Some(state) = self.split.as_mut() {
+            state.planes = planes;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let wish = planes.map(|(layout, side)| kms_scanout::SplitWish { layout, side });
+            let was = self.kms_engaged();
+            if let Some(kms) = self.kms.as_mut() {
+                kms.set_split(wish);
+            }
+            if was && !self.kms_engaged() {
+                self.scanout_changed(renderer, true);
+                self.needs_redraw = true;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = renderer;
+    }
+
+    /// This side's planes arrangement, while it presents on display planes.
+    pub(super) fn split_planes(
+        &self,
+    ) -> Option<(
+        nightjar_policy::split_screen::Layout,
+        nightjar_policy::split_screen::Side,
+    )> {
+        self.split.as_ref().and_then(|state| state.planes)
+    }
+
+    /// Split screen on display planes: the other side's newest due picture goes on this side's
+    /// second plane, in the next commit, instead of being drawn. Returns whether the planes hold
+    /// the other side (then nothing draws it); false leaves it to be drawn by the renderer.
+    #[cfg(target_os = "linux")]
+    pub fn split_planes_peer(&mut self, other: &mut Streaming) -> bool {
+        let Some((layout, side)) = self.split_planes() else {
+            return false;
+        };
+        if !self
+            .kms
+            .as_ref()
+            .is_some_and(kms_scanout::Scanout::takes_peer)
+        {
+            return false;
+        }
+        let now = session::now_us();
+        let overdue = other.skipped.take_due(now);
+        let (picture, mut dropped) = other.pacer.take_due(now);
+        let (picture, replaced) =
+            present::take_over_kept(picture, &mut other.skipped_picture, overdue);
+        dropped += replaced;
+        other.window.dropped_pacing += dropped;
+        other
+            .shared
+            .counters
+            .replaced
+            .fetch_add(u64::from(dropped), Ordering::Relaxed);
+        let Some(p) = picture.filter(|p| !p.decoded.picture.is_taken()) else {
+            // Nothing new: the plane keeps the picture it shows.
+            return true;
+        };
+        let hdr = other
+            .texture
+            .scanout_hdr(&p.decoded)
+            .is_ok_and(|hdr| hdr.is_some());
+        let (scaling, top) = (other.settings.video_scaling, other.settings.align_video_top);
+        let ready_us = p.decoded.ready_us;
+        let Some(kms) = self.kms.as_mut() else {
+            return false;
+        };
+        let result = kms.prepare_peer(p, hdr, |picture, area| {
+            half_viewport(picture, area, (layout, side.other()), scaling, top)
+        });
+        match result {
+            Ok(()) => {
+                other.unshown.shown();
+                other.first_frame = true;
+                other.window.shown += 1;
+                other.doctor.shown(0, ready_us, now);
+                self.needs_redraw = true;
+                true
+            }
+            Err(_) => {
+                self.add_toast(tr("Video planes are unavailable; the stream is drawn by the renderer. The log says why."));
+                self.needs_redraw = true;
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn split_planes_peer(&mut self, _other: &mut Streaming) -> bool {
+        false
+    }
+
     /// Puts this stream in its half of a split screen, or (None) back over the whole window.
     pub fn set_split_view(&mut self, view: Option<SplitView>) {
         let current = self.split.as_ref().and_then(|state| state.view);
@@ -316,6 +446,27 @@ mod tests {
         assert_eq!(area(None, (1920, 1080)), ((0.0, 0.0), (1920, 1080)));
         let empty = SplitState::default();
         assert_eq!(area(Some(&empty), (1920, 1080)), ((0.0, 0.0), (1920, 1080)));
+    }
+
+    #[test]
+    fn a_sides_picture_fits_its_half_of_the_planes() {
+        use nightjar_policy::split_screen::{Layout, Side};
+        let (x, y, w, h) = half_viewport(
+            (958, 1080),
+            (1920, 1080),
+            (Layout::SideBySide, Side::Second),
+            config::VideoScaling::default(),
+            false,
+        );
+        assert_eq!((x, y, w, h), (962.0, 0.0, 958.0, 1080.0));
+        let (x, y, w, h) = half_viewport(
+            (1920, 538),
+            (1920, 1080),
+            (Layout::TopBottom, Side::First),
+            config::VideoScaling::default(),
+            false,
+        );
+        assert_eq!((x, y, w, h), (0.0, 0.0, 1920.0, 538.0));
     }
 
     #[test]

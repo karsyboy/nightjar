@@ -1456,7 +1456,10 @@ impl App {
         });
         let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
-            if let Some((other, _)) = split_other.as_mut() {
+            // On display planes the other side is on a plane of its own (`split_planes_peer`).
+            if let Some((other, _)) = split_other.as_mut()
+                && !s.kms_engaged()
+            {
                 split_draw_other(other, s, renderer);
             }
             // The overlay draws into a display plane's own renderer while the planes show the

@@ -1582,7 +1582,7 @@ impl Streaming {
     }
 
     #[cfg(target_os = "linux")]
-    fn scanout_changed(&mut self, renderer: *mut SDL_Renderer, returning_to_sdl: bool) {
+    pub(super) fn scanout_changed(&mut self, renderer: *mut SDL_Renderer, returning_to_sdl: bool) {
         self.kms_last_flip_us = None;
         if let Some(kms) = self.kms.as_mut() {
             kms.reset_late_commit();

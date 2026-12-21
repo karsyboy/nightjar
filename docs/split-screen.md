@@ -32,6 +32,8 @@ Each side has its own controllers: `App::pads` for the side in `App::streaming` 
 
 The sides start one after the other through the launcher's ordinary start, run from the stream's frame (`App::poll_attempt`): the first side plays in its half while the second connects, and the empty half says what starts; a side steps aside into the other slot only once the new side's stream begins. A side that drops and reconnects does the same, beside the side still playing. The side's settings are its PC's settings over its own profile, with its half of the resolution, its share of the bitrate, and its sound output and microphone (`App::apply_split_side`); its frame rate is its own. A waiting side's pictures stay on the renderer, so nothing remakes the renderer while one waits (`App::stream_holds_renderer`).
 
+On Linux without a desktop (KMS), the side that presents holds the display planes (`kms_scanout::peer`): its picture on one plane in its half, the other side's on a second plane of the same CRTC in the other half (`plan::split_candidates`, two overlay planes over a black primary first), and the overlay above both, put out in one atomic commit with no copy and no draw. The layout test shows the side's own first picture on both planes before the planes are taken. A side that stops presenting lets the display go (`Scanout::disengage`), and the new side's next picture takes it again. A commit that changes the second plane waits for the refresh. Both sides must decode to the same format on the GPU's VA-API surfaces; otherwise, and on a card with too few planes, the planes give up and the renderer draws both sides, as it does a stream alone.
+
 When one side ends for good, the app ends it and the other reconnects at the whole screen's size and bitrate (`Streaming::take_whole_screen`), with every controller back on it.
 
 From the command line, `nightjar --host <pc> --app <game> --split-host <pc> --split-app <game> [--split-layout side-by-side|top-bottom] [--split-share <percent>] [--split-resolution <W>x<H>] [--split-bitrate <Kbps>]` starts split screen as a frontend would.
@@ -46,5 +48,4 @@ Both clients take their sizes, rectangles, bitrates and who plays where from `ni
 
 ## Limits
 
-- Direct output on Linux without a desktop (KMS) puts one stream on a display plane; split screen draws through the GPU renderer there until both sides have planes of their own in one commit.
 - One display refreshes at one rate. With VRR, both sides' pictures go out at their own time while their frame rates together fit under the display's top rate. Above it (two 120 fps streams on a 120 Hz display), the side that does not present reports its phase against the other side's presents, so two PCs that take phase lock land their frames on the same present; a PC that does not take phase lock can have a frame wait up to a refresh.
