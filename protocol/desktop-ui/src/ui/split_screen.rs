@@ -288,7 +288,7 @@ impl Launcher {
             section(ui, tr(side_label(side, layout)));
             let salt = side.index();
             let before = d.host;
-            row(ui, "PC", "", |ui| {
+            row(ui, "PC", "The PC this side streams from.", |ui| {
                 let shown = d
                     .host
                     .and_then(|id| paired.iter().find(|h| h.id == id))
@@ -314,41 +314,47 @@ impl Launcher {
             {
                 commands.push(Command::LoadApps(host.id));
             }
-            row(ui, "Game", "", |ui| match host.map(|h| &h.apps) {
-                Some(Apps::Loaded(apps)) => {
-                    let games: Vec<_> = apps.iter().filter(|a| !a.is_control_action()).collect();
-                    let shown = d
-                        .app
-                        .and_then(|id| games.iter().find(|a| a.id == id))
-                        .map_or_else(|| tr("Pick a game").to_owned(), |a| a.name.clone());
-                    Combo::from_id_salt(("split-game", salt))
-                        .selected_text(shown)
-                        .show_ui(ui, |ui| {
-                            for app in games {
-                                ui.selectable_value(&mut d.app, Some(app.id), &app.name);
-                            }
-                        })
-                        .response
-                }
-                Some(Apps::Failed(why)) => ui.label(
-                    RichText::new(trf("The PC's games could not be read: {}", &[why]))
-                        .font(regular(text::LABEL))
-                        .color(ON_SURFACE_VARIANT),
-                ),
-                Some(_) => ui.label(
-                    RichText::new(tr("Reading the PC's games…"))
-                        .font(regular(text::LABEL))
-                        .color(ON_SURFACE_VARIANT),
-                ),
-                None => ui.label(""),
-            });
             row(
                 ui,
-                "Profile",
+                "Game",
+                "The game this side plays, resumed if it already runs.",
+                |ui| match host.map(|h| &h.apps) {
+                    Some(Apps::Loaded(apps)) => {
+                        let games: Vec<_> =
+                            apps.iter().filter(|a| !a.is_control_action()).collect();
+                        let shown = d
+                            .app
+                            .and_then(|id| games.iter().find(|a| a.id == id))
+                            .map_or_else(|| tr("Pick a game").to_owned(), |a| a.name.clone());
+                        Combo::from_id_salt(("split-game", salt))
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                for app in games {
+                                    ui.selectable_value(&mut d.app, Some(app.id), &app.name);
+                                }
+                            })
+                            .response
+                    }
+                    Some(Apps::Failed(why)) => ui.label(
+                        RichText::new(trf("The PC's games could not be read: {}", &[why]))
+                            .font(regular(text::LABEL))
+                            .color(ON_SURFACE_VARIANT),
+                    ),
+                    Some(_) => ui.label(
+                        RichText::new(tr("Reading the PC's games…"))
+                            .font(regular(text::LABEL))
+                            .color(ON_SURFACE_VARIANT),
+                    ),
+                    None => ui.label(""),
+                },
+            );
+            row(
+                ui,
+                "PC profile",
                 "This PC's settings, its frame rate too, for everything but the resolution and bitrate.",
                 |ui| {
                     Combo::from_id_salt(("split-profile", salt))
-                        .selected_text(profile_name(d.profile, "Profile in use"))
+                        .selected_text(profile_name(d.profile, en("Profile in use")))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut d.profile, None, tr("Profile in use"));
                             for (id, name) in &profiles {
@@ -358,12 +364,15 @@ impl Launcher {
                         .response
                 },
             );
-            row(ui, "Sound output", "", |ui| {
+            row(ui, "Sound output", "Where this side's sound plays.", |ui| {
                 device_combo(ui, ("split-out", salt), &mut d.audio_output, &playback)
             });
-            row(ui, "Microphone", "", |ui| {
-                device_combo(ui, ("split-mic", salt), &mut d.microphone, &recording)
-            });
+            row(
+                ui,
+                "Microphone",
+                "Which microphone this side's PC hears.",
+                |ui| device_combo(ui, ("split-mic", salt), &mut d.microphone, &recording),
+            );
         }
         ui.add_space(space::L);
         let ready = draft.setup();
@@ -653,22 +662,18 @@ pub fn show_section(ui: &mut Ui, view: &CardView) -> Option<CardAction> {
     use crate::glyphs::Icon as G;
     use crate::menu_style;
     let mut out = None;
-    let label = |side: Side| tr(side_label(side, view.layout));
     menu_style::note(
         ui,
         &trf(
-            "This page acts on the {} side: {}.",
-            &[
-                &label(view.current).to_lowercase(),
-                &view.sides[view.current.index()],
-            ],
+            "This page acts on {}.",
+            &[&view.sides[view.current.index()]],
         ),
     );
     let other = view.current.other();
     if menu_style::action(
         ui,
         G::Screen,
-        &trf("{} side: {}", &[&label(other), &view.sides[other.index()]]),
+        &trf("Show the other side: {}", &[&view.sides[other.index()]]),
         None,
     )
     .clicked()
@@ -691,14 +696,7 @@ pub fn show_section(ui: &mut Ui, view: &CardView) -> Option<CardAction> {
             out = Some(CardAction::Share(share));
         }
     });
-    if menu_style::action(
-        ui,
-        G::Leave,
-        &trf("End the {} side", &[&label(view.current).to_lowercase()]),
-        None,
-    )
-    .clicked()
-    {
+    if menu_style::action(ui, G::Leave, tr("End this side"), None).clicked() {
         out = Some(CardAction::EndSide(view.current));
     }
     out

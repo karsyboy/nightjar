@@ -532,10 +532,9 @@ impl App {
             return;
         }
         eprintln!("nightjar: split screen: a side did not start; the other plays on alone");
-        let label = side.label(split.setup.layout).to_lowercase();
         let others = std::mem::take(&mut split.other_pads);
         if let Some((s, _)) = self.streaming.as_mut() {
-            s.show_toast(trf("The {} side could not start.", &[&label]));
+            s.show_toast(tr("The other side could not start."));
         }
         self.split_survivor(others);
     }
@@ -720,9 +719,44 @@ impl App {
         if let Some(action) = self.overlay.split_action.take() {
             self.split_card_action(action);
         }
+        self.split_sync_filter();
         if std::mem::take(&mut self.overlay.split_selector_done) {
             self.set_split_selector(false);
             self.split_follow_keyboard();
+        }
+    }
+
+    /// The input filter's split: the side that presents takes the keyboard and mouse, and each
+    /// side its own controllers.
+    fn split_sync_filter(&mut self) {
+        let Some(split) = self.split.as_ref() else {
+            return;
+        };
+        let ids = |pads: &Gamepads| pads.pads.iter().map(|p| p.id.0).collect::<Vec<_>>();
+        if let Some((s, _)) = self.streaming.as_ref() {
+            s.direct_motion.set_primary(true);
+            s.direct_motion.set_pads(ids(&self.pads));
+        }
+        if let Some(other) = split.other() {
+            other.direct_motion.set_primary(false);
+            other.direct_motion.set_pads(ids(&split.other_pads));
+        }
+    }
+
+    /// An event the split screen took (the selector's, or the other side's controller's) no
+    /// longer holds later input back in the filter of the side whose controller sent it.
+    pub(crate) fn split_release(&self, event: &SDL_Event) {
+        let owner = pad_of(event)
+            .zip(self.split.as_ref())
+            .filter(|(pad, split)| split.other_has_pad(*pad))
+            .and_then(|(_, split)| split.other());
+        match owner {
+            Some(other) => other.direct_motion.dispatched(event),
+            None => {
+                if let Some((s, _)) = self.streaming.as_ref() {
+                    s.direct_motion.dispatched(event);
+                }
+            }
         }
     }
 
@@ -750,6 +784,7 @@ impl App {
         if let Some((s, _)) = self.streaming.as_mut() {
             s.needs_redraw = true;
         }
+        self.split_sync_filter();
     }
 
     /// The keyboard and mouse's side presents.
@@ -1245,12 +1280,13 @@ impl App {
 }
 
 /// Where both sides draw, before the side that presents does: its own half, and the other's half
-/// in the same frame. Returns the other side's stream, for it to draw into that frame.
+/// in the same frame. Returns the other side's stream, for it to draw into that frame, and its
+/// controllers, which its input filter holds while the frame is presented.
 pub(crate) fn split_views<'a>(
     split: Option<&'a mut SplitScreen>,
     presenting: &mut Streaming,
     renderer: *mut SDL_Renderer,
-) -> Option<&'a mut Streaming> {
+) -> Option<(&'a mut Streaming, &'a mut Gamepads)> {
     let split = split?;
     let (mut w, mut h) = (0, 0);
     // SAFETY: a live renderer.
@@ -1262,6 +1298,8 @@ pub(crate) fn split_views<'a>(
             area: stream::split::view_rect(rects[split.current.index()]),
             pq_target: false,
             other_draws_planes_direct: false,
+            presents: true,
+            clock: None,
         }));
         return None;
     }
@@ -1269,22 +1307,29 @@ pub(crate) fn split_views<'a>(
         return None;
     }
     let (current, other_side) = (split.current, split.current.other());
-    let other = split.other_mut()?;
+    let SplitScreen {
+        other, other_pads, ..
+    } = split;
+    let (other, _) = other.as_mut()?;
     presenting.set_split_view(Some(stream::split::SplitView {
         area: stream::split::view_rect(rects[current.index()]),
         pq_target: false,
         other_draws_planes_direct: other.split_draws_planes_direct(),
+        presents: true,
+        clock: None,
     }));
     other.set_split_view(Some(stream::split::SplitView {
         area: stream::split::view_rect(rects[other_side.index()]),
         pq_target: false,
         other_draws_planes_direct: false,
+        presents: false,
+        clock: presenting.split_clock(),
     }));
     // A picture due on either side makes the frame.
     if other.split_due(nightjar_core::session::now_us()) {
         presenting.needs_redraw = true;
     }
-    Some(other)
+    Some((other, other_pads))
 }
 
 /// The other side draws into the frame the presenting side is making, after its picture and

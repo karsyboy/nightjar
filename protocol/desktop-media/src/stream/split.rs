@@ -29,6 +29,12 @@ pub struct SplitView {
     /// For the side that presents: whether the other side's picture draws with the plane pass, so
     /// the frame may still be video only.
     pub other_draws_planes_direct: bool,
+    /// This side presents the window.
+    pub presents: bool,
+    /// For the side that does not present: when the presenting side's next present is due and
+    /// how far apart they come, µs and ns, which its phase lock aims at under VRR
+    /// ([`Streaming::split_clock`]).
+    pub clock: Option<(i64, i64)>,
 }
 
 /// A side's split screen state.
@@ -105,6 +111,20 @@ impl Streaming {
             || self.skipped_picture.is_some()
             || self.pacer.next_due().is_some_and(|due| due <= now_us)
             || self.skipped.due_us().is_some_and(|due| due <= now_us)
+    }
+
+    /// The presenting side's present clock, for the other side's phase lock: its next picture's
+    /// due time (or a frame after its last present) and its frame period.
+    pub fn split_clock(&self) -> Option<(i64, i64)> {
+        let period_us = self.pacer.frame_us();
+        if period_us == 0 {
+            return None;
+        }
+        let next = self
+            .pacer
+            .next_due()
+            .or_else(|| self.flip_guard.last_flip_us.map(|at| at + period_us))?;
+        Some((next as i64, period_us as i64 * 1000))
     }
 
     /// Whether this side's current picture draws with the plane pass.
@@ -204,6 +224,14 @@ impl Streaming {
         true
     }
 
+    /// Around the other side's present: this side's controllers are read, and leave from the
+    /// input filter, as they do around a stream's own present (`direct_motion`), by this side's
+    /// rules. Its controllers are on loan to the filter for that time.
+    pub fn split_beside(&self, window: *mut SDL_Window, presenting: bool) {
+        self.direct_motion
+            .presenting(presenting.then(|| self.direct_rules(window)));
+    }
+
     /// The presenting side's last present, for the other side's [`Streaming::split_presented`]:
     /// when it went out and came back, or None if the display refused it.
     pub fn split_last_flip(&mut self) -> Option<Option<(u64, u64)>> {
@@ -299,6 +327,8 @@ mod tests {
                 area: view_rect(second),
                 pq_target: false,
                 other_draws_planes_direct: false,
+                presents: false,
+                clock: None,
             }),
             ..SplitState::default()
         };

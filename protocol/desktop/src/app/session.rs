@@ -1447,9 +1447,16 @@ impl App {
         );
         // Split screen: the other side draws into its half of this frame (`stream::split`).
         let mut split_other = split_views(self.split.as_mut(), streaming, renderer);
+        // Its controllers leave from the input filter while this frame waits to present, as the
+        // side that presents lends its own (`direct_motion`).
+        let split_loan = split_other.as_mut().map(|(other, pads)| {
+            let loan = other.direct_motion.lend(std::mem::take(*pads));
+            other.split_beside(window, true);
+            loan
+        });
         let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
-            if let Some(other) = split_other.as_deref_mut() {
+            if let Some((other, _)) = split_other.as_mut() {
                 split_draw_other(other, s, renderer);
             }
             // The overlay draws into a display plane's own renderer while the planes show the
@@ -1458,7 +1465,7 @@ impl App {
                 switch_overlay_target(gui_overlay, main_renderer, renderer, gui, overlay);
             // In a video-only frame on a PQ output the overlay's meshes write PQ themselves.
             gui.set_window_state(s.ui_state(renderer));
-            let other = split_other.as_deref();
+            let other = split_other.as_ref().map(|(other, _)| &**other);
             if let Some(ref lent) = lent_pads {
                 shortcuts_changed = draw_overlay(
                     gui,
@@ -1516,10 +1523,14 @@ impl App {
             sdl::read_back_frames(main_renderer, false);
         }
         // The present that carried the other side's picture counts it, or keeps it for the next.
-        if let Some(other) = split_other
-            && let Some(flip) = streaming.split_last_flip()
-        {
-            other.split_presented(flip);
+        if let Some((other, pads)) = split_other {
+            other.split_beside(window, false);
+            if let Some(loan) = split_loan {
+                *pads = loan.take_back();
+            }
+            if let Some(flip) = streaming.split_last_flip() {
+                other.split_presented(flip);
+            }
         }
         let kms_engaged_now = streaming.kms_overlay_engaged();
         if agent_capture && !agent_capture_done {
@@ -1882,6 +1893,7 @@ impl App {
         // Split screen: the selector takes what moves the inputs, and the other side's
         // controllers play there.
         if self.split_selector_event(event) || self.split_route_event(event) {
+            self.split_release(event);
             return;
         }
         self.dispatch_stream_event_inner(event);

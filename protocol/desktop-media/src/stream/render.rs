@@ -927,7 +927,15 @@ impl Streaming {
                 if !cfg!(windows) && held > 1 && clocked.is_none() {
                     report_held = 1;
                 }
-                let timing = clocked.or_else(|| {
+                // Split screen with VRR: the side beside the one that presents is shown at that
+                // side's presents, so they are its latches (`split::SplitView::clock`).
+                let beside_clock = self
+                    .split
+                    .as_ref()
+                    .and_then(|state| state.view)
+                    .filter(|view| !view.presents && self.pacer.mode != PacingMode::Vsync)
+                    .and_then(|view| view.clock);
+                let timing = beside_clock.or(clocked).or_else(|| {
                     self.display_timing(renderer, begin, refresh_hz, report_held, true)
                 });
                 // Fractional V-Sync: the lock aims at the hold's own target, the present lead
@@ -1675,11 +1683,18 @@ impl Streaming {
     }
 
     pub(super) fn phase_lock_enabled(&self) -> bool {
+        // Split screen: the side that does not present times its frames to the other side's
+        // presents, with VRR too, so both PCs' frames go out in one present.
+        let beside = self
+            .split
+            .as_ref()
+            .and_then(|state| state.view)
+            .is_some_and(|view| !view.presents);
         phase_lock_active(
             self.facts.phase_lock,
             self.settings.phase_lock,
             self.pacer.mode,
-        )
+        ) || (beside && self.facts.phase_lock && self.settings.phase_lock)
     }
 
     /// Sends a reliable Phase Lock release sentinel once a stream that previously reported fixed-
