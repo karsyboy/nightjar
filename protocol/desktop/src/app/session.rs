@@ -1438,7 +1438,9 @@ impl App {
         // banner) BEFORE presentation so Linux KMS and video-only paths draw and display the
         // overlay plane even when performance stats, Control Center, and toasts are all off.
         streaming.set_interactive_hud_visible(
-            overlay.pc_keyboard.visible || overlay.radial_wheel.is_overlay_visible(),
+            overlay.pc_keyboard.visible
+                || overlay.radial_wheel.is_overlay_visible()
+                || overlay.split_selector.is_some(),
             overlay.agent_banner_visible(),
         );
         // Split screen: the other side draws into its half of this frame (`stream::split`).
@@ -1865,8 +1867,9 @@ impl App {
         if self.take_pairing_url(event) {
             return;
         }
-        // Split screen: the other side's controllers play there.
-        if self.split_route_event(event) {
+        // Split screen: the selector takes what moves the inputs, and the other side's
+        // controllers play there.
+        if self.split_selector_event(event) || self.split_route_event(event) {
             return;
         }
         self.dispatch_stream_event_inner(event);

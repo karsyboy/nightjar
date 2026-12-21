@@ -38,6 +38,10 @@ pub(super) struct Host<'a> {
     pub(super) monitor_switch: &'a mut overlay::MonitorSwitchControl,
     /// Armed when Screenshot tile is clicked so capture runs on the next clean video frame.
     pub(super) screenshot_after_menu: &'a mut bool,
+    /// Split screen's row (`ui::split_screen::show_section`), while both sides play.
+    pub(super) split_card: Option<&'a ui::split_screen::CardView>,
+    /// What split screen's row asked for this frame.
+    pub(super) split_action: &'a mut Option<ui::split_screen::CardAction>,
     /// The page to show from the next frame on.
     pub(super) next: Option<stream_menu::Page>,
     /// The module to turn to.
@@ -1120,6 +1124,13 @@ impl Host<'_> {
             }
             // The page is theirs alone: who waits to join and the guests show without a fold to open.
             "guests" => show_guests_section(ui, s),
+            "split_screen" => {
+                if let Some(view) = self.split_card
+                    && let Some(action) = ui::split_screen::show_section(ui, view)
+                {
+                    *self.split_action = Some(action);
+                }
+            }
             // Copies need a clipboard and exports a place the player can open the file from: an
             // Apple TV has neither (the file would sit in the app's own container), so it keeps
             // only the diagnostics to read on screen.

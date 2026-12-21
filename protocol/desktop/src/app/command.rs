@@ -925,6 +925,12 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     self.hosts.load_apps(host);
                 }
             }
+            Command::StartSplit(setup) => {
+                if let Err(why) = self.start_split(*setup) {
+                    self.launcher
+                        .message(tr("Split screen could not start"), tr(why).to_owned());
+                }
+            }
             Command::OpenApps(host) => {
                 if !matches!(self.hosts.get(host).map(|h| &h.apps), Some(Apps::Loaded(_))) {
                     self.hosts.load_apps(host);

@@ -15,30 +15,9 @@
 //! reconnects at the whole screen's size and bitrate and plays alone.
 
 use super::*;
-use nightjar_policy::split_screen::{self as policy, Assignments, Input, Layout, Side};
+use nightjar_policy::split_screen::{self as policy, Assignments, Input, Side};
 
-/// What one side streams: a PC, a game on it, the profile for its own settings (None: the profile
-/// a stream would use now), and its sound output and microphone (empty: the system's default).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SideSetup {
-    pub host: u64,
-    pub app: i32,
-    pub profile: Option<u64>,
-    pub audio_output: String,
-    pub microphone: String,
-}
-
-/// What split screen starts with, from its setup page.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SplitSetup {
-    pub layout: Layout,
-    /// The first side's share of the bitrate, in percent (`split_screen::normalize_share`).
-    pub share: u8,
-    /// The profile whose resolution, frame rate and bitrate the sides share (None: the main
-    /// settings).
-    pub layout_profile: Option<u64>,
-    pub sides: [SideSetup; 2],
-}
+pub(crate) use nightjar_desktop_ui::ui::split_screen::{SideSetup, SplitSetup};
 
 /// Split screen while it runs.
 pub(crate) struct SplitScreen {
@@ -59,6 +38,9 @@ pub(crate) struct SplitScreen {
     pub selector: bool,
     /// Both sides have played: a side that reconnects does not open the selector again.
     introduced: bool,
+    /// Each controller's last stick direction on the selector (-1, 0, 1), so a held stick moves
+    /// it once.
+    stick: std::collections::HashMap<u32, i32>,
 }
 
 impl SplitScreen {
@@ -194,6 +176,7 @@ impl App {
             starting: Some(Side::First),
             selector: false,
             introduced: false,
+            stick: Default::default(),
         });
         self.start_split_side(Side::First);
         Ok(())
@@ -294,11 +277,11 @@ impl App {
         let first_start = !split.introduced;
         split.introduced = true;
         self.split_place_inputs();
-        // The first time both play, the selector asks who plays where.
-        if first_start && let Some(split) = self.split.as_mut() {
-            split.selector = true;
-        }
         self.split_follow_keyboard();
+        // The first time both play, the selector asks who plays where.
+        if first_start {
+            self.set_split_selector(true);
+        }
     }
 
     /// A split side's start failed or was cancelled: the side that plays takes the whole
@@ -372,9 +355,21 @@ impl App {
             }
             return;
         }
-        // The keyboard and mouse play on the side that presents, unless its Control Center is up.
+        // The keyboard and mouse play on the side that presents, unless its Control Center or
+        // the selector is up.
         let menu_open = self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible);
-        if !menu_open {
+        let selector = self.split.as_ref().is_some_and(|s| s.selector);
+        if !menu_open && !selector {
+            self.split_follow_keyboard();
+        }
+        let view = self.split_selector_view();
+        self.overlay.split_selector = view;
+        self.overlay.split_card = self.split_card_view();
+        if let Some(action) = self.overlay.split_action.take() {
+            self.split_card_action(action);
+        }
+        if std::mem::take(&mut self.overlay.split_selector_done) {
+            self.set_split_selector(false);
             self.split_follow_keyboard();
         }
     }
@@ -561,6 +556,245 @@ impl App {
             assignments.remove_pad(u64::from(pad.0));
         }
         other.handle(event, window, renderer, other_pads);
+        true
+    }
+
+    /// The screen selector's view for this frame, or None while it is down.
+    pub(crate) fn split_selector_view(&self) -> Option<ui::split_screen::SelectorView> {
+        let split = self
+            .split
+            .as_ref()
+            .filter(|s| s.selector && s.both_play())?;
+        let (current, _) = self.streaming.as_ref()?;
+        let other = split.other()?;
+        let name_of = |s: &Streaming| trf("{} on {}", &[&s.facts.app_name, &s.facts.host_name]);
+        let mut sides = [String::new(), String::new()];
+        sides[split.current.index()] = name_of(current);
+        sides[split.current.other().index()] = name_of(other);
+        let pad_name = |id: u64| {
+            self.pads
+                .pads
+                .iter()
+                .chain(split.other_pads.pads.iter())
+                .find(|p| u64::from(p.id.0) == id)
+                .map(|p| p.name.clone())
+        };
+        let inputs = split
+            .assignments
+            .all()
+            .iter()
+            .filter_map(|(input, side)| {
+                let name = match input {
+                    Input::KeyboardMouse => tr("Keyboard and mouse").to_owned(),
+                    Input::Pad(id) => pad_name(*id)?,
+                };
+                Some(ui::split_screen::SelectorInput {
+                    input: *input,
+                    name,
+                    side: *side,
+                })
+            })
+            .collect();
+        Some(ui::split_screen::SelectorView {
+            layout: split.setup.layout,
+            sides,
+            inputs,
+        })
+    }
+
+    /// Opens or closes the screen selector; the streams run on either way.
+    pub(crate) fn set_split_selector(&mut self, open: bool) {
+        let window = self.window;
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        if split.selector == open {
+            return;
+        }
+        split.selector = open;
+        split.stick.clear();
+        eprintln!(
+            "nightjar: split screen: the screen selector {}",
+            if open { "opens" } else { "closes" }
+        );
+        if let Some((s, _)) = self.streaming.as_mut() {
+            // The pointer is free to click Done while the selector is up.
+            s.set_capture(window, !open);
+            s.needs_redraw = true;
+        }
+    }
+
+    /// Split screen's row in the Control Center, while both sides play.
+    fn split_card_view(&self) -> Option<ui::split_screen::CardView> {
+        let split = self.split.as_ref().filter(|s| s.both_play())?;
+        let (current, _) = self.streaming.as_ref()?;
+        let other = split.other()?;
+        let name_of = |s: &Streaming| trf("{} on {}", &[&s.facts.app_name, &s.facts.host_name]);
+        let mut sides = [String::new(), String::new()];
+        sides[split.current.index()] = name_of(current);
+        sides[split.current.other().index()] = name_of(other);
+        Some(ui::split_screen::CardView {
+            layout: split.setup.layout,
+            current: split.current,
+            sides,
+            share: split.setup.share,
+        })
+    }
+
+    /// Does what split screen's Control Center row asked for.
+    fn split_card_action(&mut self, action: ui::split_screen::CardAction) {
+        use ui::split_screen::CardAction;
+        let window = self.window;
+        match action {
+            CardAction::ShowSide(side) => {
+                let current = self.split.as_ref().map(|s| s.current);
+                if current == Some(side) {
+                    return;
+                }
+                // The Control Center moves to that side: closed on this one, open on the other.
+                if let Some((s, _)) = self.streaming.as_mut()
+                    && s.menu_visible
+                {
+                    s.toggle_menu(window, &mut self.pads);
+                }
+                self.split_swap();
+                if let Some((s, _)) = self.streaming.as_mut()
+                    && !s.menu_visible
+                {
+                    s.toggle_menu(window, &mut self.pads);
+                }
+            }
+            CardAction::Selector => {
+                if let Some((s, _)) = self.streaming.as_mut()
+                    && s.menu_visible
+                {
+                    s.toggle_menu(window, &mut self.pads);
+                }
+                self.set_split_selector(true);
+            }
+            CardAction::Share(share) => self.set_split_share(share),
+            CardAction::EndSide(side) => {
+                if self.split.as_ref().map(|s| s.current) != Some(side) {
+                    self.split_swap();
+                }
+                if let Some((s, _)) = self.streaming.as_mut() {
+                    if s.menu_visible {
+                        s.toggle_menu(window, &mut self.pads);
+                    }
+                    s.exit = Some(Exit::User);
+                }
+            }
+        }
+    }
+
+    /// An event while the screen selector is up: a controller's direction moves that
+    /// controller, the arrow keys move the keyboard and mouse, A, Start, Enter or Escape close
+    /// it, and the pointer goes to its Done button. Returns whether the selector took it.
+    pub(crate) fn split_selector_event(&mut self, event: &SDL_Event) -> bool {
+        let Some(split) = self.split.as_mut().filter(|s| s.selector && s.both_play()) else {
+            return false;
+        };
+        let layout = split.setup.layout;
+        // SAFETY: reading the type, then the member that type names.
+        let kind = SDL_EventType(unsafe { event.r#type });
+        let mut moved: Option<(Input, policy::SelectorPress)> = None;
+        let mut close = false;
+        match kind {
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN => {
+                // SAFETY: a gamepad button event.
+                let b = unsafe { event.gbutton };
+                let pad = Input::Pad(u64::from(b.which.0));
+                let button = SDL_GamepadButton(i32::from(b.button));
+                let (dx, dy) = match button {
+                    SDL_GAMEPAD_BUTTON_DPAD_LEFT => (-1, 0),
+                    SDL_GAMEPAD_BUTTON_DPAD_RIGHT => (1, 0),
+                    SDL_GAMEPAD_BUTTON_DPAD_UP => (0, -1),
+                    SDL_GAMEPAD_BUTTON_DPAD_DOWN => (0, 1),
+                    _ => (0, 0),
+                };
+                if let Some(press) = policy::direction_press(layout, dx, dy) {
+                    moved = Some((pad, press));
+                }
+                close = matches!(button, SDL_GAMEPAD_BUTTON_SOUTH | SDL_GAMEPAD_BUTTON_START);
+            }
+            SDL_EVENT_GAMEPAD_AXIS_MOTION => {
+                // SAFETY: a gamepad axis event.
+                let a = unsafe { event.gaxis };
+                let along = match layout {
+                    policy::Layout::SideBySide => SDL_GAMEPAD_AXIS_LEFTX,
+                    policy::Layout::TopBottom => SDL_GAMEPAD_AXIS_LEFTY,
+                };
+                if SDL_GamepadAxis(i32::from(a.axis)) == along {
+                    let dir = if a.value < -20_000 {
+                        -1
+                    } else if a.value > 20_000 {
+                        1
+                    } else if a.value.unsigned_abs() < 8_000 {
+                        0
+                    } else {
+                        return true;
+                    };
+                    let last = split.stick.insert(a.which.0, dir).unwrap_or(0);
+                    if dir != 0 && dir != last {
+                        let (dx, dy) = match layout {
+                            policy::Layout::SideBySide => (dir, 0),
+                            policy::Layout::TopBottom => (0, dir),
+                        };
+                        moved = policy::direction_press(layout, dx, dy)
+                            .map(|press| (Input::Pad(u64::from(a.which.0)), press));
+                    }
+                }
+            }
+            SDL_EVENT_GAMEPAD_BUTTON_UP
+            | SDL_EVENT_JOYSTICK_AXIS_MOTION
+            | SDL_EVENT_JOYSTICK_BUTTON_DOWN
+            | SDL_EVENT_JOYSTICK_BUTTON_UP
+            | SDL_EVENT_JOYSTICK_HAT_MOTION => {}
+            SDL_EVENT_KEY_DOWN => {
+                // SAFETY: a key event.
+                let k = unsafe { event.key };
+                let (dx, dy) = match k.scancode {
+                    SDL_SCANCODE_LEFT => (-1, 0),
+                    SDL_SCANCODE_RIGHT => (1, 0),
+                    SDL_SCANCODE_UP => (0, -1),
+                    SDL_SCANCODE_DOWN => (0, 1),
+                    _ => (0, 0),
+                };
+                if let Some(press) = policy::direction_press(layout, dx, dy) {
+                    moved = Some((Input::KeyboardMouse, press));
+                }
+                close = matches!(
+                    k.scancode,
+                    SDL_SCANCODE_RETURN | SDL_SCANCODE_KP_ENTER | SDL_SCANCODE_ESCAPE
+                );
+            }
+            SDL_EVENT_KEY_UP | SDL_EVENT_TEXT_INPUT => {}
+            SDL_EVENT_MOUSE_MOTION
+            | SDL_EVENT_MOUSE_BUTTON_DOWN
+            | SDL_EVENT_MOUSE_BUTTON_UP
+            | SDL_EVENT_MOUSE_WHEEL => {
+                self.gui.handle(event, Scale::of(self.window));
+                if let Some((s, _)) = self.streaming.as_mut() {
+                    s.needs_redraw = true;
+                }
+            }
+            _ => return false,
+        }
+        if let Some((input, press)) = moved {
+            let side = match press {
+                policy::SelectorPress::TowardFirst => Side::First,
+                _ => Side::Second,
+            };
+            // The keyboard's side presents once the selector closes.
+            self.split_place(input, side);
+        }
+        if close {
+            self.set_split_selector(false);
+            self.split_follow_keyboard();
+        }
+        if let Some((s, _)) = self.streaming.as_mut() {
+            s.needs_redraw = true;
+        }
         true
     }
 

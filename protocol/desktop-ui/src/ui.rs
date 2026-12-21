@@ -51,6 +51,7 @@ mod settings;
 pub use settings::ios::touch_mode_name;
 mod settings_previews;
 mod spring;
+pub mod split_screen;
 mod store_badges;
 pub mod stream_hud;
 mod types;
@@ -113,6 +114,8 @@ pub struct Launcher {
     pub reconnecting: bool,
     pub settings: Settings,
     pub profiles: Profiles,
+    /// The split screen setup page's choices, kept while Nightjar runs.
+    pub split_draft: split_screen::SplitDraft,
     pub network: crate::network_types::Network,
     pub ssid_supported: bool,
     home_wifi_name: String,
@@ -428,6 +431,7 @@ impl Launcher {
             cards: Vec::new(),
             home_ready: false,
             no_pcs: false,
+            split_draft: Default::default(),
             paired_notice: None,
             home_root: false,
             header_width: 0.0,
@@ -767,6 +771,9 @@ impl Launcher {
                                 Screen::LatencyBenchmark => {
                                     self.latency_benchmark_page(ui, &view, &mut commands)
                                 }
+                                Screen::SplitScreen => {
+                                    self.split_page(ui, &view, &mut commands)
+                                }
                                 Screen::Home
                                 | Screen::Settings
                                 | Screen::HostSettings(_)
@@ -972,6 +979,7 @@ impl Launcher {
             Screen::StreamHotkeys => tr("Stream hotkeys").to_owned(),
             Screen::About => tr("About").to_owned(),
             Screen::LatencyBenchmark => tr("Latency benchmark").to_owned(),
+            Screen::SplitScreen => tr("Split screen").to_owned(),
             Screen::HdrCalibration => tr("HDR display calibration").to_owned(),
         };
         // Back names where it leads when that is a destination's page, so a screen reader tells

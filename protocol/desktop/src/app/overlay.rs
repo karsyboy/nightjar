@@ -494,6 +494,14 @@ struct CachedCompactDevice {
 /// UI-owned in-stream menu/overlay state lifted off [`stream::Streaming`].
 #[derive(Default)]
 pub(crate) struct StreamOverlay {
+    /// Split screen's selector over the stream, while it is up (`app::split`).
+    pub(crate) split_selector: Option<ui::split_screen::SelectorView>,
+    /// Its Done was clicked.
+    pub(crate) split_selector_done: bool,
+    /// Split screen's row in the Control Center, while both sides play.
+    pub(crate) split_card: Option<ui::split_screen::CardView>,
+    /// What that row asked for, for the app's next frame.
+    pub(crate) split_action: Option<ui::split_screen::CardAction>,
     pub(crate) menu: control_center::Navigation,
     /// What was in the hand last while the Control Center was open: its hints name that device.
     pub(crate) input: input_source::InputSource,
@@ -1515,7 +1523,7 @@ pub(crate) fn draw_overlay(
         overlay.radial_wheel.is_overlay_visible() && !s.menu_visible && curtain.is_none();
     let audio_muted_badge = !s.menu_visible && s.local_audio_available() && s.stream_muted();
     s.set_interactive_hud_visible(
-        overlay.pc_keyboard.visible || radial_visible,
+        overlay.pc_keyboard.visible || radial_visible || overlay.split_selector.is_some(),
         agent_banner_shown,
     );
     let has_sw_fallback = s.decoder_fallback_notice().is_some();
@@ -1533,6 +1541,7 @@ pub(crate) fn draw_overlay(
         && !agent_banner_shown
         && !radial_visible
         && !audio_muted_badge
+        && overlay.split_selector.is_none()
     {
         if std::mem::take(&mut overlay.menu_was_visible) {
             gui.platform(window, &egui::PlatformOutput::default());
@@ -1611,6 +1620,7 @@ pub(crate) fn draw_overlay(
     // The menu and the screens that take input always run egui. The overlay repaints the shapes it
     // drew while what it shows is unchanged: its lines change once a second, not every present.
     let live = s.menu_visible
+        || overlay.split_selector.is_some()
         || mic_only
         || input_only
         || curtain.is_some()
@@ -1670,6 +1680,12 @@ pub(crate) fn draw_overlay(
     let title = overlay.cached_title_str().to_owned();
     let output = gui.run(window, renderer, |ui| {
         let ctx = ui.ctx().clone();
+        // Split screen's selector, over the whole window: who plays where.
+        if let Some(view) = &overlay.split_selector
+            && ui::split_screen::selector(&ctx, view)
+        {
+            overlay.split_selector_done = true;
+        }
         // The curtain in the root layer, opaque over the picture; the menu and the toasts draw over it.
         if let Some(view) = &curtain {
             let go_hint = overlay.input.go(pads.swap_face_buttons);

@@ -94,15 +94,19 @@ impl Side {
     }
 }
 
-/// The stream size of one side: half the whole screen's size along the cut, even, and never
-/// smaller than the smallest stream either app starts.
+/// The stream size of one side: half of the whole screen's size along the cut, less the divider
+/// between the halves ([`divider_px`]), even, and never smaller than the smallest stream either
+/// app starts. On a window the size of the whole screen each side's half ([`side_rects`]) is then
+/// exactly its stream's size, so its picture is drawn one pixel to one pixel.
 pub fn side_size(full: (u32, u32), layout: Layout) -> (u32, u32) {
     let (w, h) = full;
+    let gap = divider_px((w as i32, h as i32)) as u32;
+    let half = |len: u32| even_down(len.saturating_sub(gap) / 2);
     let (w, h) = match layout {
-        Layout::SideBySide => (w / 2, h),
-        Layout::TopBottom => (w, h / 2),
+        Layout::SideBySide => (half(w), h),
+        Layout::TopBottom => (w, half(h)),
     };
-    (even_down(w).max(MIN_WIDTH), even_down(h).max(MIN_HEIGHT))
+    (w.max(MIN_WIDTH), h.max(MIN_HEIGHT))
 }
 
 fn even_down(value: u32) -> u32 {
@@ -134,14 +138,15 @@ pub fn divider_px(window: (i32, i32)) -> i32 {
     ((short / 270).max(2) + 1) & !1
 }
 
-/// Where each side draws in a window of this size: both halves, less the divider between them.
-/// The first rectangle is [`Side::First`]'s.
+/// Where each side draws in a window of this size: two equal halves, even in size, with at least
+/// [`divider_px`] between them. The first rectangle is [`Side::First`]'s.
 pub fn side_rects(window: (i32, i32), layout: Layout) -> [Rect; 2] {
     let (w, h) = (window.0.max(0), window.1.max(0));
     let gap = divider_px(window);
+    let half = |len: i32| ((len - gap).max(0) / 2) & !1;
     match layout {
         Layout::SideBySide => {
-            let half = ((w - gap) / 2).max(0);
+            let half = half(w);
             [
                 Rect {
                     x: 0,
@@ -158,7 +163,7 @@ pub fn side_rects(window: (i32, i32), layout: Layout) -> [Rect; 2] {
             ]
         }
         Layout::TopBottom => {
-            let half = ((h - gap) / 2).max(0);
+            let half = half(h);
             [
                 Rect {
                     x: 0,
@@ -485,12 +490,13 @@ mod tests {
 
     #[test]
     fn halves_follow_the_cut_and_stay_even() {
-        assert_eq!(side_size((3840, 2160), Layout::SideBySide), (1920, 2160));
-        assert_eq!(side_size((3840, 2160), Layout::TopBottom), (3840, 1080));
-        assert_eq!(side_size((2880, 1920), Layout::SideBySide), (1440, 1920));
+        // Half, less the divider: 8 px at 2160 lines, 4 px at 1080.
+        assert_eq!(side_size((3840, 2160), Layout::SideBySide), (1916, 2160));
+        assert_eq!(side_size((3840, 2160), Layout::TopBottom), (3840, 1076));
+        assert_eq!(side_size((1920, 1080), Layout::TopBottom), (1920, 538));
+        assert_eq!(side_size((2880, 1920), Layout::SideBySide), (1436, 1920));
         // An odd half rounds down to even.
         assert_eq!(side_size((1366, 768), Layout::SideBySide), (682, 768));
-        assert_eq!(side_size((1280, 802), Layout::TopBottom), (1280, 400));
         // Never under the smallest stream.
         assert_eq!(side_size((400, 300), Layout::TopBottom), (400, 240));
     }
@@ -525,16 +531,16 @@ mod tests {
                 x: 0,
                 y: 0,
                 w: 1280,
-                h: 399
+                h: 398
             }
         );
         assert_eq!(
             b,
             Rect {
                 x: 0,
-                y: 401,
+                y: 402,
                 w: 1280,
-                h: 399
+                h: 398
             }
         );
         // Both halves are always the same size.
@@ -542,6 +548,26 @@ mod tests {
             let [a, b] = side_rects((w, 200), Layout::SideBySide);
             assert_eq!(a.w, b.w);
             assert!(a.x + a.w <= b.x);
+        }
+    }
+
+    #[test]
+    fn a_window_the_size_of_the_screen_shows_each_stream_one_to_one() {
+        for full in [
+            (3840, 2160),
+            (2560, 1440),
+            (1920, 1080),
+            (2880, 1920),
+            (1280, 800),
+            (1366, 768),
+        ] {
+            for layout in [Layout::SideBySide, Layout::TopBottom] {
+                let (w, h) = side_size(full, layout);
+                let rects = side_rects((full.0 as i32, full.1 as i32), layout);
+                for r in rects {
+                    assert_eq!((r.w as u32, r.h as u32), (w, h), "{full:?} {layout:?}");
+                }
+            }
         }
     }
 
@@ -608,7 +634,7 @@ mod tests {
         assert_eq!(
             a,
             SideStream {
-                width: 1920,
+                width: 1916,
                 height: 2160,
                 fps: 120,
                 bitrate_kbps: 750_000
