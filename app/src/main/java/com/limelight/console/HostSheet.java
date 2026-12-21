@@ -139,6 +139,15 @@ public final class HostSheet extends FrameLayout {
     }
 
     void show(List<Row> list, Consumer<HomeModel.HostCard> onPick) {
+        show(list, onPick, 0, null, null, null);
+    }
+
+    /**
+     * The same with one more row after the PCs: {@code icon}, {@code label} and {@code note}, running {@code extra}
+     * once the sheet closes; none while {@code extra} is null.
+     */
+    void show(List<Row> list, Consumer<HomeModel.HostCard> onPick, int icon, CharSequence label, CharSequence note,
+              Runnable extra) {
         rows.removeAllViews();
         View first = null;
         LayoutInflater inflater = LayoutInflater.from(getContext());
@@ -158,6 +167,26 @@ public final class HostSheet extends FrameLayout {
             });
             rows.addView(view);
             if (first == null || row.current) first = view;
+        }
+        if (extra != null) {
+            View view = inflater.inflate(R.layout.home_host_sheet_row, rows, false);
+            view.setMinimumHeight(Math.max(view.getMinimumHeight(),
+                    getResources().getDimensionPixelSize(R.dimen.home_destination_height)));
+            ImageView image = view.findViewById(R.id.host_row_dot);
+            ViewGroup.LayoutParams size = image.getLayoutParams();
+            size.width = size.height = Math.round(20 * getResources().getDisplayMetrics().density);
+            image.setLayoutParams(size);
+            image.setImageResource(icon);
+            image.setImageTintList(android.content.res.ColorStateList.valueOf(
+                    com.google.android.material.color.MaterialColors.getColor(view, com.google.android.material.R.attr.colorOnSurface)));
+            ((TextView) view.findViewById(R.id.host_row_name)).setText(label);
+            ((TextView) view.findViewById(R.id.host_row_status)).setText(note);
+            view.setContentDescription(getContext().getString(R.string.library_item_description, label, note));
+            view.setOnClickListener(v -> {
+                close();
+                extra.run();
+            });
+            rows.addView(view);
         }
         place();
         open = true;

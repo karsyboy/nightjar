@@ -44,7 +44,7 @@ public final class StreamMenu {
         NATIVE_PAGE, NATIVE_RESUME, SUSPEND_GAME, RESUME_GAME, SAVE_CLIP, RECORD, SHORTCUTS, CLOSE,
         OVERLAY_OFF, OVERLAY_MICRO, OVERLAY_COMPACT, OVERLAY_STATISTICS, OVERLAY_DEBUG,
         OVERLAY_TOP_LEFT, OVERLAY_TOP_RIGHT, OVERLAY_BOTTOM_LEFT, OVERLAY_BOTTOM_RIGHT,
-        OVERLAY_COPY, STREAM_DIAGNOSTICS, STREAM_HEALTH, LATENCY_TEST, PROBLEM_REPORT
+        OVERLAY_COPY, STREAM_DIAGNOSTICS, STREAM_HEALTH, LATENCY_TEST, PROBLEM_REPORT, SPLIT_SCREEN
     }
 
     public enum Section {
@@ -201,6 +201,8 @@ public final class StreamMenu {
         public com.limelight.nativeapi.NativeDisplays.Response monitorDisplays;
         /** Enables in-stream pure video surface screenshot card in the Quick tab (API 26+). */
         public boolean screenshotAvailable;
+        /** Split screen: a second PC beside this stream, or, on a split screen side, the sides' players and bitrate. */
+        public boolean splitScreenOffered;
 
         public Options(NvApp.Role role, ComputerDetails host) {
             this.role = role;
@@ -433,6 +435,7 @@ public final class StreamMenu {
     private static String localTabOf(Item item) {
         switch (item) {
             case SCREENSHOT: return ControlCenterModel.QUICK;
+            case SPLIT_SCREEN: return ControlCenterModel.QUICK;
             case SWITCH_DISPLAY: return ControlCenterModel.PICTURE;
             case STREAM_MUTE: return ControlCenterModel.AUDIO;
             case PRIVACY_CURTAIN: return ControlCenterModel.CONTROLS_PC;

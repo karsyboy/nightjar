@@ -484,6 +484,208 @@ pub const fn after_end(ended: Side, other_running: bool) -> AfterEnd {
     }
 }
 
+/// The rules above for the Android app, which reaches them through JNI
+/// (`protocol/android/src/split_screen.rs`): one JSON request in, one JSON answer out.
+pub mod json {
+    use super::{
+        Assignments, Input, Layout, PairRefusal, SelectorPress, Side, check_pair, direction_press,
+        side_kbps, side_rects, side_size, survivor, total_kbps,
+    };
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    enum Request {
+        /// Where each side draws in a window.
+        Rects { window: (i32, i32), layout: String },
+        /// What one side streams with, at its own PC profile's frame rate.
+        Side {
+            full: (u32, u32),
+            layout: String,
+            fps: u32,
+            #[serde(default)]
+            kbps: u32,
+            share: u8,
+            side: usize,
+        },
+        /// What the side left alone streams with once it has the whole screen.
+        Survivor {
+            full: (u32, u32),
+            fps: u32,
+            #[serde(default)]
+            kbps: u32,
+        },
+        /// Whether two PCs may share the screen.
+        Pair {
+            first: Option<String>,
+            second: Option<String>,
+        },
+        /// The selector move a stick or D-pad push makes, if any.
+        Direction { layout: String, dx: i32, dy: i32 },
+        /// Who plays where after pads come or go, or after an input moved.
+        Assign {
+            #[serde(default)]
+            placed: Vec<(String, usize)>,
+            #[serde(default)]
+            present: Option<Vec<u64>>,
+            #[serde(default)]
+            place: Option<(String, usize)>,
+        },
+    }
+
+    fn input_key(input: Input) -> String {
+        match input {
+            Input::KeyboardMouse => "keyboard_mouse".into(),
+            Input::Pad(id) => format!("pad:{id}"),
+        }
+    }
+
+    fn input_of(key: &str) -> Option<Input> {
+        match key {
+            "keyboard_mouse" => Some(Input::KeyboardMouse),
+            _ => key.strip_prefix("pad:")?.parse().ok().map(Input::Pad),
+        }
+    }
+
+    fn assignments(placed: &[(String, usize)]) -> Assignments {
+        let mut assignments = Assignments::new();
+        for (key, side) in placed {
+            if let Some(input) = input_of(key) {
+                assignments.place(input, Side::from_index(*side));
+            }
+        }
+        assignments
+    }
+
+    fn answer(request: Request) -> Value {
+        match request {
+            Request::Rects { window, layout } => {
+                let rects = side_rects(window, Layout::from_key(&layout));
+                json!({ "rects": rects.map(|r| [r.x, r.y, r.w, r.h]) })
+            }
+            Request::Side {
+                full,
+                layout,
+                fps,
+                kbps,
+                share,
+                side,
+            } => {
+                let (width, height) = side_size(full, Layout::from_key(&layout));
+                let bitrate = side_kbps(total_kbps(kbps, full, fps), share)[side.min(1)];
+                json!({ "width": width, "height": height, "bitrate_kbps": bitrate })
+            }
+            Request::Survivor { full, fps, kbps } => {
+                let alone = survivor(full, fps, kbps);
+                json!({ "width": alone.width, "height": alone.height, "bitrate_kbps": alone.bitrate_kbps })
+            }
+            Request::Pair { first, second } => match check_pair(first.as_ref(), second.as_ref()) {
+                Ok(()) => json!({ "refusal": null }),
+                Err(refusal) => json!({
+                    "refusal": match refusal {
+                        PairRefusal::Missing(Side::First) => "missing_first",
+                        PairRefusal::Missing(Side::Second) => "missing_second",
+                        PairRefusal::SamePc => "same_pc",
+                    },
+                    "text": refusal.en(),
+                }),
+            },
+            Request::Direction { layout, dx, dy } => {
+                let press =
+                    direction_press(Layout::from_key(&layout), dx, dy).map(|press| match press {
+                        SelectorPress::TowardFirst => 0,
+                        _ => 1,
+                    });
+                json!({ "side": press })
+            }
+            Request::Assign {
+                placed,
+                present,
+                place,
+            } => {
+                let mut assignments = assignments(&placed);
+                if let Some(present) = present {
+                    assignments.follow_pads(&present);
+                }
+                if let Some((key, side)) = place
+                    && let Some(input) = input_of(&key)
+                {
+                    assignments.place(input, Side::from_index(side));
+                }
+                let placed: Vec<(String, usize)> = assignments
+                    .all()
+                    .iter()
+                    .map(|(input, side)| (input_key(*input), side.index()))
+                    .collect();
+                json!({ "placed": placed, "empty_side": assignments.empty_side().map(Side::index) })
+            }
+        }
+    }
+
+    /// A request that can't be read answers `{"error":"invalid","detail":…}`.
+    pub fn call(request: &str) -> String {
+        match serde_json::from_str::<Request>(request) {
+            Ok(request) => answer(request).to_string(),
+            Err(e) => json!({ "error": "invalid", "detail": e.to_string() }).to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::call;
+        use serde_json::Value;
+
+        fn ask(request: &str) -> Value {
+            serde_json::from_str(&call(request)).unwrap()
+        }
+
+        #[test]
+        fn android_reads_the_same_halves_and_bitrates_as_desktop() {
+            let rects = ask(r#"{"op":"rects","window":[1920,1080],"layout":"side_by_side"}"#);
+            assert_eq!(rects["rects"][0], serde_json::json!([0, 0, 958, 1080]));
+            assert_eq!(rects["rects"][1], serde_json::json!([962, 0, 958, 1080]));
+            let side = ask(
+                r#"{"op":"side","full":[1920,1080],"layout":"top_bottom","fps":60,"kbps":40000,"share":60,"side":1}"#,
+            );
+            assert_eq!(side["width"], 1920);
+            assert_eq!(side["height"], 538);
+            assert_eq!(side["bitrate_kbps"], 16000);
+            let alone = ask(r#"{"op":"survivor","full":[1920,1080],"fps":60,"kbps":40000}"#);
+            assert_eq!(alone["bitrate_kbps"], 40000);
+        }
+
+        #[test]
+        fn pairs_directions_and_assignments_follow_the_shared_rules() {
+            assert_eq!(
+                ask(r#"{"op":"pair","first":"a","second":"a"}"#)["refusal"],
+                "same_pc"
+            );
+            assert_eq!(
+                ask(r#"{"op":"pair","first":"a","second":null}"#)["refusal"],
+                "missing_second"
+            );
+            assert!(ask(r#"{"op":"pair","first":"a","second":"b"}"#)["refusal"].is_null());
+            assert_eq!(
+                ask(r#"{"op":"direction","layout":"top_bottom","dx":5,"dy":-1}"#)["side"],
+                0
+            );
+            assert!(
+                ask(r#"{"op":"direction","layout":"side_by_side","dx":0,"dy":1}"#)["side"]
+                    .is_null()
+            );
+            // Two new pads go one to each side, the first to the first side; then the keyboard moves to the second.
+            let placed = ask(r#"{"op":"assign","present":[7,9],"place":["keyboard_mouse",1]}"#);
+            assert_eq!(
+                placed["placed"],
+                serde_json::json!([["keyboard_mouse", 1], ["pad:7", 0], ["pad:9", 1]])
+            );
+            assert!(placed["empty_side"].is_null());
+            assert_eq!(ask(r#"{"op":"what"}"#)["error"], "invalid");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

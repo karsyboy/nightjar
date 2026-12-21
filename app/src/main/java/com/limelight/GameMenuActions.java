@@ -341,6 +341,9 @@ final class GameMenuActions {
         options.hostAudioUnread = hostActions.hostAudioUnread();
         options.quickSuspendOffered = hostActions.quickSuspend.offered();
         options.quickSuspendPaused = hostActions.quickSuspend.paused();
+        options.splitScreenOffered = game.app.getRole() == com.limelight.nvstream.http.NvApp.Role.STREAM && !DualScreen.isSecond(game.getIntent())
+                && game.externalPresentation == null
+                && (game instanceof GameSplitSide || GameSplitSide.available(game));
         options.micButtonAvailable = game.micButton != null;
         options.micButtonShown = game.micButton != null && game.prefConfig.micButton;
         options.menuButtonAvailable = game.menuButton != null;
@@ -501,6 +504,7 @@ final class GameMenuActions {
             case UPDATE_HOST: action = this::confirmUpdateHost; break;
             case SWITCH_DISPLAY: action = hostActions::showSwitchDisplayPicker; break;
             case SCREENSHOT: action = this::captureStreamScreenshot; break;
+            case SPLIT_SCREEN: action = this::showSplitScreen; break;
             case SUSPEND_GAME:
             case RESUME_GAME: action = () -> hostActions.quickSuspend.choose(item); break;
             case SAVE_CLIP:
@@ -777,6 +781,45 @@ final class GameMenuActions {
      * Leaves the stream as the player asked. A game set to quit on leave is quit first, while the
      * stream still holds the host connection; a failure is reported because the game stays running.
      */
+    /**
+     * Split screen from the stream menu: on a split screen side, who plays where, the bitrate share and this
+     * side's end; on any other stream, a second PC beside this one, which keeps its game on the first side.
+     */
+    private void showSplitScreen() {
+        if (game instanceof GameSplitSide) {
+            ((GameSplitSide) game).showSplitMenu();
+            return;
+        }
+        String uuid = game.getIntent().getStringExtra(Game.EXTRA_PC_UUID);
+        String uniqueId = game.getIntent().getStringExtra(Game.EXTRA_UNIQUEID);
+        com.limelight.nvstream.http.ComputerDetails here = game.conn.getHostDetails();
+        android.content.ServiceConnection link = new android.content.ServiceConnection() {
+            @Override
+            public void onServiceConnected(android.content.ComponentName name, android.os.IBinder service) {
+                java.util.List<com.limelight.nvstream.http.ComputerDetails> saved =
+                        ((com.limelight.computers.ComputerManagerService.ComputerManagerBinder) service).getSavedComputers();
+                game.unbindService(this);
+                if (game.isFinishing() || game.isDestroyed()) return;
+                com.limelight.nvstream.http.ComputerDetails pc = here;
+                for (com.limelight.nvstream.http.ComputerDetails one : saved) {
+                    if (one.uuid != null && one.uuid.equals(uuid)) pc = one;
+                }
+                SplitScreenSetup.showBeside(game, saved, uniqueId, pc, game.app, this::leaveForSplitScreen);
+            }
+
+            private void leaveForSplitScreen() {
+                // The game keeps running on the PC: the first side resumes it in its half.
+                if (game.connected && game.conn != null) game.conn.announceDisconnect();
+                game.finish();
+            }
+
+            @Override
+            public void onServiceDisconnected(android.content.ComponentName name) {}
+        };
+        game.bindService(new android.content.Intent(game, com.limelight.computers.ComputerManagerService.class), link,
+                android.content.Context.BIND_AUTO_CREATE);
+    }
+
     void leaveStream() {
         if (com.limelight.console.OpenPlay.isAutoStart(game.getIntent())) {
             com.limelight.console.OpenPlay.streamEnded(game, 0, true);

@@ -80,6 +80,7 @@ final class ControllerSlotRouter {
     }
 
     void onInputDeviceAdded(int deviceId) {
+        if (!ControllerHandler.padsOfThisProcess.test(deviceId)) return;
         if (handler.connectionStarted && !handler.stopped && handler.conn.canSendControllerInput()) {
             ControllerHandler.InputDeviceContext context = prepareInputDevice(deviceId);
             if (context != null) handler.sendControllerInputPacket(context);
@@ -810,10 +811,11 @@ final class ControllerSlotRouter {
 
     ControllerHandler.InputDeviceContext prepareInputDevice(int deviceId) {
         InputDevice device = InputDevice.getDevice(deviceId);
-        if (device == null || !ControllerDeviceClassifier.isGamepadDevice(device)) return null;
         // Built-in or virtual devices that merely advertise gamepad keys (#29, #30) get a
         // number when they first send gamepad input, never ahead of the real pads.
-        if (!ControllerDeviceClassifier.hasJoystickAxes(device) && !ControllerDeviceClassifier.isExternal(device)) return null;
+        if (!ControllerDeviceClassifier.isPlayerPad(device)) return null;
+        // In split screen, a pad the other side plays with is that side's alone.
+        if (!ControllerHandler.padsOfThisProcess.test(deviceId)) return null;
         ControllerHandler.InputDeviceContext context = getOrCreateInputDeviceContext(deviceId, device);
         handler.assignControllerNumberIfNeeded(context);
         return context;

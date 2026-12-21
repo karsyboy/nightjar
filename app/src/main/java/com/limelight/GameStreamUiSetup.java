@@ -160,6 +160,9 @@ final class GameStreamUiSetup {
         if (DualScreen.isSecond(game.getIntent())) {
             DualScreen.configureSecond(game.prefConfig, game.getWindowManager().getDefaultDisplay());
         }
+        if (SplitScreen.isSide(game.getIntent())) {
+            SplitScreen.configureSide(game.prefConfig, game.getIntent());
+        }
         game.prefConfig.packed444 = PackedFallback.effective(
                 game.prefConfig.packed444, game.getIntent().getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
         game.getIntent().putExtra(Game.EXTRA_STREAM_NETWORK, game.prefConfig.layers.network.name());
@@ -407,6 +410,7 @@ final class GameStreamUiSetup {
         if (game.prefConfig.onscreenController) gamepadMask |= 1;
         boolean secondScreen = DualScreen.isSecond(game.getIntent());
         if (secondScreen) gamepadMask = 0;
+
         LimeLog.info("Controllers: " + ControllersChoice.key(game.prefConfig.sendControllers, game.prefConfig.multiController)
                 + " from main settings, " + connectedControllers + " connected, gamepad mask 0x"
                 + Integer.toHexString(gamepadMask) + (secondScreen ? " (second screen)" : ""));
@@ -573,7 +577,8 @@ final class GameStreamUiSetup {
         // Always bind UsbDriverService for primary streams so plug-and-play Steam Controller (2026)
         // USB devices work with zero extra settings; UsbDriverService.shouldClaimDevice still gates
         // Xbox/DualSense/Switch Pro behind their existing preferences.
-        if (!DualScreen.isSecond(game.getIntent())
+        // The driver's service lives in the main process: a stream in a process of its own never binds it.
+        if (!DualScreen.isSecond(game.getIntent()) && !SplitScreen.isSide(game.getIntent())
                 && game.app.getRole() != NvApp.Role.REMOTE_MONITOR) {
             game.usbDriverReleased = false;
             game.usbDriverServiceBound = game.bindService(
@@ -634,7 +639,7 @@ final class GameStreamUiSetup {
      */
     static void maybeShowBatteryHint(Game game) {
         if (game.prefConfig != null && game.prefConfig.disableWarnings) return;
-        if (DualScreen.isSecond(game.getIntent())) return;
+        if (DualScreen.isSecond(game.getIntent()) || SplitScreen.isSide(game.getIntent())) return;
         android.content.SharedPreferences hints =
                 game.getSharedPreferences("stream_hints", Context.MODE_PRIVATE);
         if (hints.getBoolean("battery_hint_shown", false)) return;
