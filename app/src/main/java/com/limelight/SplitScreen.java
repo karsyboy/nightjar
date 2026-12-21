@@ -139,6 +139,12 @@ final class SplitScreen {
             config.bitrate = stream[2];
             // The size is the split screen's, never the side's display's.
             config.resolutionFollowsScreen = false;
+            // Exactly half: the PC renders the side on a display of its own at the side's size, instead of
+            // fitting its own screen into the half with bars in the picture.
+            config.virtualDisplay = true;
+            if (config.hostDisplay == com.limelight.preferences.HostDisplayChoice.PHYSICAL) {
+                config.hostDisplay = com.limelight.preferences.HostDisplayChoice.HOST_DEFAULT;
+            }
         }
         String output = intent.getStringExtra(EXTRA_AUDIO_OUTPUT);
         if (output != null) config.audioOutputDevice = output;

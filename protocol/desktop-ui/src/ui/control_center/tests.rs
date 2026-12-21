@@ -189,6 +189,7 @@ impl Demo {
                 surface: self.surface,
                 input: self.input,
                 sub_page: self.sub_page.is_some(),
+                side: None,
             };
             let (saved, kbps, night_mode, headphone_surround, adaptive_bitrate, keep_bitrate, picture_switches, audio_surround_row, usb_panel, controller_settings_note, notice, host_update, confirm_host_update, sub_page) = (
                 &self.saved,
@@ -1487,4 +1488,26 @@ fn down_walks_a_scrolling_page_to_its_end_before_the_footer_and_never_back() {
         after.rect.center().x < first.rect.center().x,
         "the left way out (Disconnect) first, under Return to stream"
     );
+}
+
+/// Split screen: the scrim covers the window less the side the Control Center acts on.
+#[test]
+fn the_scrim_leaves_the_sides_half_clear() {
+    let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(2560.0, 1440.0));
+    let left = Rect::from_min_max(pos2(0.0, 0.0), pos2(1276.0, 1440.0));
+    let around = super::scrim_around(screen, left);
+    assert_eq!(
+        around,
+        vec![Rect::from_min_max(pos2(1276.0, 0.0), pos2(2560.0, 1440.0))]
+    );
+    let bottom = Rect::from_min_max(pos2(0.0, 723.0), pos2(2560.0, 1440.0));
+    assert_eq!(
+        super::scrim_around(screen, bottom),
+        vec![Rect::from_min_max(pos2(0.0, 0.0), pos2(2560.0, 723.0))]
+    );
+    let area: f32 = super::scrim_around(screen, left)
+        .iter()
+        .map(|r| r.area())
+        .sum();
+    assert_eq!(area + left.area(), screen.area());
 }

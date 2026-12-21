@@ -94,6 +94,7 @@ impl Menu {
                 surface: surface(ui.ctx()),
                 input: overlay.input,
                 sub_page: overlay.menu.page != Page::Grid,
+                side: None,
             };
             let leave = drawer(
                 ui.ctx(),

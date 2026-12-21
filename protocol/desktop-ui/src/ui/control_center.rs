@@ -268,6 +268,9 @@ pub struct Frame<'a> {
     pub input: InputSource,
     /// A sub-page or confirmation is up: the 4-pill tab bar rests until it is left.
     pub sub_page: bool,
+    /// Split screen: the half of the window whose stream this Control Center acts on. It stays
+    /// clear of the scrim, outlined, so it is plain which side the page is for.
+    pub side: Option<Rect>,
 }
 
 /// What the user did around the page.
@@ -289,10 +292,25 @@ fn triggers(style: glyphs::Style) -> (&'static str, &'static str) {
 }
 
 /// Paints the restrained Smoked Obsidian drawer panel (zero stream-time blur, zero `LIVE_BACKDROP`).
-fn paint_panel(ui: &Ui, g: &Geometry, _surface: Surface) {
+fn paint_panel(ui: &Ui, g: &Geometry, _surface: Surface, side: Option<Rect>) {
     let ctx = ui.ctx();
     let screen = ctx.content_rect();
-    ui.painter().rect_filled(screen, 0, ob::DRAWER_SCRIM);
+    match side {
+        Some(side) => {
+            for rect in scrim_around(screen, side) {
+                ui.painter().rect_filled(rect, 0, ob::DRAWER_SCRIM);
+            }
+            ui.painter().rect_stroke(
+                side.shrink(1.5),
+                0,
+                Stroke::new(3.0, ob::RUBY_FILL),
+                StrokeKind::Inside,
+            );
+        }
+        None => {
+            ui.painter().rect_filled(screen, 0, ob::DRAWER_SCRIM);
+        }
+    }
     let high = crate::theme::high_contrast();
     let dock = g.placement == Placement::Dock;
     let outer = if dock {
@@ -340,6 +358,20 @@ fn paint_panel(ui: &Ui, g: &Geometry, _surface: Surface) {
         glass::rim(&mut shapes, ctx, outer, RADIUS, 1.0, &rim_grad);
     }
     ui.painter().extend(shapes);
+}
+
+/// The scrim's rectangles around `side`: the screen less the side the Control Center acts on.
+fn scrim_around(screen: Rect, side: Rect) -> Vec<Rect> {
+    let side = side.intersect(screen);
+    [
+        Rect::from_min_max(screen.min, pos2(screen.max.x, side.min.y)),
+        Rect::from_min_max(pos2(screen.min.x, side.max.y), screen.max),
+        Rect::from_min_max(pos2(screen.min.x, side.min.y), pos2(side.min.x, side.max.y)),
+        Rect::from_min_max(pos2(side.max.x, side.min.y), pos2(screen.max.x, side.max.y)),
+    ]
+    .into_iter()
+    .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+    .collect()
 }
 
 /// Compact live telemetry header: title + right-aligned trigger/key hint, live telemetry line below.
@@ -746,7 +778,7 @@ pub fn show(
                 .interact(beside, Id::unique("control-center-scrim"), Sense::CLICK)
                 .clicked();
             ui.interact(g.panel, Id::unique("control-center-panel"), Sense::CLICK);
-            paint_panel(ui, &g, frame.surface);
+            paint_panel(ui, &g, frame.surface, frame.side);
 
             let header_bottom = header(ui, g.content, frame);
             let tabs_rect = Rect::from_min_size(

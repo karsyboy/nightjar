@@ -2140,7 +2140,7 @@ fn overlay_digest(
 /// Where the overlay sits: its corner, 16 points in from both edges and clear of a notch or a
 /// corner camera (`safe`).
 /// A split screen side's half, from the window's pixels into egui's points.
-fn split_half_points(ctx: &egui::Context, area: SDL_FRect) -> egui::Rect {
+pub(crate) fn split_half_points(ctx: &egui::Context, area: SDL_FRect) -> egui::Rect {
     let ppp = ctx.pixels_per_point().max(0.1);
     egui::Rect::from_min_size(
         egui::pos2(area.x / ppp, area.y / ppp),

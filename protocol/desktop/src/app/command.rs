@@ -981,6 +981,13 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 }
             }
             Command::CancelConnect => {
+                // The input that ended a split screen side does not cancel the other's reconnect.
+                if self.split_taking_over() {
+                    eprintln!(
+                        "nightjar: split screen: a cancel right after the other side ended is ignored"
+                    );
+                    return;
+                }
                 if let Some(cli) = self.cli.as_mut() {
                     cli.cancel();
                 }

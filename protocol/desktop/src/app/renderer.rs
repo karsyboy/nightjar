@@ -1236,6 +1236,7 @@ impl App {
 
     /// Ends the stream with `exit` and updates `--autostream` if active.
     pub(crate) fn finish_stream_exit(&mut self, exit: Exit) {
+        let exit = self.split_takeover_exit(exit);
         // A split screen side that ended for good leaves the other to play alone.
         if self.split_stream_exit(&exit) {
             return;

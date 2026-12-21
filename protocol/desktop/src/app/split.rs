@@ -457,6 +457,12 @@ impl App {
         settings.bitrate_kbps = kbps;
         settings.audio_output_device.clone_from(&setup.audio_output);
         settings.mic_input_device.clone_from(&setup.microphone);
+        // Exactly half: the PC renders the side on a display of its own at the side's size. Without
+        // one it would fit its own screen (16:9, say) into the half, with bars in the picture.
+        settings.virtual_display = true;
+        if settings.host_display == config::HostDisplay::Physical {
+            settings.host_display = config::HostDisplay::HostDefault;
+        }
         // Both sides share the window: neither takes it to another mode or monitor of its own.
         settings.dual_screen = false;
         eprintln!(
@@ -1004,7 +1010,12 @@ impl App {
             "nightjar: split screen: the screen selector {}",
             if open { "opens" } else { "closes" }
         );
+        // The selector takes every key and controller: nothing reaches either PC while it is up.
+        if let Some((other, _)) = split.other.as_mut() {
+            other.set_split_input_held(open);
+        }
         if let Some((s, _)) = self.streaming.as_mut() {
+            s.set_split_input_held(open);
             // The pointer is free to click Done while the selector is up.
             s.set_capture(window, !open);
             s.needs_redraw = true;
@@ -1276,12 +1287,64 @@ impl App {
             );
         }
         survivor.take_whole_screen(whole.width, whole.height, whole.bitrate_kbps);
+        // The input that ended the other side (still held, or queued) must not end this one, nor
+        // cancel its reconnect: it is dropped, and for a moment a leave or a cancel is ignored.
+        self.split_takeover = Some(Instant::now());
+        self.overlay.radial_wheel.cancel_disconnect_countdown();
+        self.overlay.radial_wheel.dismiss(true);
+        // SAFETY: SDL's own event queue, on the main thread.
+        unsafe {
+            SDL_FlushEvents(SDL_EVENT_KEY_DOWN.0, SDL_EVENT_TEXT_INPUT.0);
+            SDL_FlushEvents(SDL_EVENT_MOUSE_BUTTON_DOWN.0, SDL_EVENT_MOUSE_BUTTON_UP.0);
+            SDL_FlushEvents(
+                SDL_EVENT_JOYSTICK_AXIS_MOTION.0,
+                SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED.0,
+            );
+        }
+    }
+
+    /// Whether a side took the whole screen a moment ago ([`App::split_takeover`]).
+    pub(crate) fn split_taking_over(&mut self) -> bool {
+        match self.split_takeover {
+            Some(at) if at.elapsed() < SPLIT_TAKEOVER_SETTLE => true,
+            Some(_) => {
+                self.split_takeover = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A stream's exit right after its side took the whole screen: a leave there is the input
+    /// that ended the other side, so the side left goes on with its reconnect instead.
+    pub(crate) fn split_takeover_exit(&mut self, exit: Exit) -> Exit {
+        let taking_over = matches!(exit, Exit::User) && self.split_taking_over();
+        let exit = takeover_exit(exit, taking_over);
+        if taking_over {
+            eprintln!(
+                "nightjar: split screen: a leave right after the other side ended is ignored; the side left takes the whole screen"
+            );
+        }
+        exit
     }
 }
 
 /// Where both sides draw, before the side that presents does: its own half, and the other's half
 /// in the same frame. Returns the other side's stream, for it to draw into that frame, and its
 /// controllers, which its input filter holds while the frame is presented.
+/// The exit a stream ends with while its side may be taking the whole screen: a leave then is
+/// the input that ended the other side, and the side left reconnects across the screen instead.
+fn takeover_exit(exit: Exit, taking_over: bool) -> Exit {
+    if taking_over && matches!(exit, Exit::User) {
+        Exit::Reconnect
+    } else {
+        exit
+    }
+}
+
+/// How long after a side took the whole screen the input that ended the other side is ignored.
+const SPLIT_TAKEOVER_SETTLE: Duration = Duration::from_millis(1500);
+
 pub(crate) fn split_views<'a>(
     split: Option<&'a mut SplitScreen>,
     presenting: &mut Streaming,
@@ -1356,5 +1419,25 @@ pub(crate) fn split_wait(wait: stream::Wait, other: stream::Wait) -> stream::Wai
     match (wait, other) {
         (stream::Wait::For(a), stream::Wait::For(b)) => stream::Wait::For(a.min(b)),
         _ => stream::Wait::Now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leave_right_after_the_other_side_ended_is_the_side_left_taking_the_screen() {
+        assert!(matches!(takeover_exit(Exit::User, true), Exit::Reconnect));
+        // Afterwards a leave is a leave, and other ends are what they are.
+        assert!(matches!(takeover_exit(Exit::User, false), Exit::User));
+        assert!(matches!(
+            takeover_exit(Exit::CloseWindow, true),
+            Exit::CloseWindow
+        ));
+        assert!(matches!(
+            takeover_exit(Exit::Reconnect, true),
+            Exit::Reconnect
+        ));
     }
 }

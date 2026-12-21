@@ -50,6 +50,7 @@ public class SplitScreenTest {
         config.usbDriver = true;
         config.onscreenController = true;
         config.dualScreen = true;
+        config.hostDisplay = com.limelight.preferences.HostDisplayChoice.PHYSICAL;
         Intent intent = side(1, "top_bottom", 60, 40000)
                 .putExtra(SplitScreen.EXTRA_AUDIO_OUTPUT, "usb").putExtra(SplitScreen.EXTRA_MICROPHONE, "wired");
         SplitScreen.configureSide(config, intent);
@@ -60,10 +61,12 @@ public class SplitScreenTest {
         assertEquals("usb", config.audioOutputDevice);
         assertEquals("wired", config.micInputDevice);
         assertFalse("the size is split screen's, not the side's display's", config.resolutionFollowsScreen);
+        assertTrue("the PC renders the side at its size", config.virtualDisplay);
         // A stream in a process of its own: no USB drivers, no second screen, no on-screen controller.
         assertFalse(config.usbDriver);
         assertFalse(config.dualScreen);
         assertFalse(config.onscreenController);
+        assertEquals(com.limelight.preferences.HostDisplayChoice.HOST_DEFAULT, config.hostDisplay);
     }
 
     @Test

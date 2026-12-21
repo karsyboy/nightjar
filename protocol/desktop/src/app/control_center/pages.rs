@@ -1784,6 +1784,7 @@ mod control_center_80_shots {
                 surface: Surface::Baked,
                 input: input_source::InputSource::Pad(glyphs::Style::Xbox),
                 sub_page: false,
+                side: None,
             };
             let mut volume = 0.75_f32;
             let mut muted = false;

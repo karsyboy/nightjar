@@ -206,9 +206,11 @@ impl Streaming {
         // SAFETY: a live window.
         let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
         // A microphone-only session sends the PC no input at all.
+        let held = self.split_input_held();
         let ours = self.captured
             && self.focused
             && !self.menu_visible
+            && !held
             && !self.plan.mic_only
             && !self.agent_approval_holds_cursor;
         direct_motion::Rules {
@@ -224,6 +226,7 @@ impl Streaming {
             ),
             // The launch curtain's A and B are the main loop's (`curtain_press`).
             pads: !self.menu_visible
+                && !held
                 && !self.curtain_down()
                 && self.facts.role != AppRole::RemoteMonitor
                 && self.settings.controllers

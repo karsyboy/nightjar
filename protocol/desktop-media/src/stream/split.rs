@@ -41,6 +41,9 @@ pub struct SplitView {
 #[derive(Default)]
 pub(super) struct SplitState {
     pub(super) view: Option<SplitView>,
+    /// A split screen panel over the streams (the screen selector) takes the keys and controllers:
+    /// nothing goes to this side's PC until it closes ([`Streaming::set_split_input_held`]).
+    pub(super) input_held: bool,
     /// The picture this side drew into the presenting side's frame, until that present went out
     /// ([`Streaming::split_presented`]).
     frame: Option<present::Pending>,
@@ -230,6 +233,17 @@ impl Streaming {
     }
 
     /// The half this stream draws in, if it shares the window.
+    /// While the screen selector is up it takes the keys and controllers: they wait for the main
+    /// loop instead of leaving for this side's PC from the input filter.
+    pub fn set_split_input_held(&mut self, held: bool) {
+        self.split.get_or_insert_with(Default::default).input_held = held;
+    }
+
+    /// Whether a split screen panel holds this side's input ([`Self::set_split_input_held`]).
+    pub fn split_input_held(&self) -> bool {
+        self.split.as_ref().is_some_and(|state| state.input_held)
+    }
+
     pub fn split_view(&self) -> Option<SplitView> {
         self.split.as_ref().and_then(|state| state.view)
     }
