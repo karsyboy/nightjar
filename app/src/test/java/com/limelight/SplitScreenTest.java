@@ -13,6 +13,10 @@ import android.graphics.Rect;
 
 import com.limelight.preferences.PreferenceConfiguration;
 
+import com.limelight.nvstream.http.ComputerDetails;
+
+import com.limelight.nvstream.http.NvApp;
+
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -137,11 +141,11 @@ public class SplitScreenTest {
 
     /** A stream whose dialogs stand on another window, as a split screen side's do. */
     public static class OverBoth extends android.app.Activity implements com.limelight.ui.StreamWindow {
-        android.os.IBinder token;
+        android.view.Window over;
 
         @Override public boolean usesFullDisplayForVideo() { return true; }
         @Override public boolean isWindowedStream() { return false; }
-        @Override public android.os.IBinder dialogToken() { return token; }
+        @Override public android.view.Window dialogWindow() { return over; }
     }
 
     @Test
@@ -150,9 +154,39 @@ public class SplitScreenTest {
         android.app.Dialog dialog = new android.app.Dialog(side);
         com.limelight.ui.StreamWindow.stand(dialog.getWindow(), side);
         assertNull("without one, in its own half", dialog.getWindow().getAttributes().token);
-        side.token = new android.os.Binder();
+        side.over = org.robolectric.Robolectric.buildActivity(android.app.Activity.class).setup().get().getWindow();
+        side.over.getAttributes().token = new android.os.Binder();
         com.limelight.ui.StreamWindow.stand(dialog.getWindow(), side);
-        assertSame(side.token, dialog.getWindow().getAttributes().token);
+        assertSame(side.over.getAttributes().token, dialog.getWindow().getAttributes().token);
+    }
+
+    private static ComputerDetails pc(String uuid) {
+        ComputerDetails pc = new ComputerDetails();
+        pc.uuid = uuid;
+        return pc;
+    }
+
+    @Test
+    public void pickingTheOtherSidesPcTradesTheTwo() {
+        SplitScreenSetup.Side[] sides = {new SplitScreenSetup.Side(), new SplitScreenSetup.Side()};
+        NvApp racing = new NvApp("Racing"), shooter = new NvApp("Shooter");
+        sides[0].pc = pc("a");
+        sides[0].app = racing;
+        sides[1].pc = pc("b");
+        sides[1].app = shooter;
+        sides[1].profile = "couch";
+        SplitScreenSetup.pick(sides, 0, pc("b"), true);
+        assertEquals("b", sides[0].pc.uuid);
+        assertSame(shooter, sides[0].app);
+        assertEquals("couch", sides[0].profile);
+        assertEquals("a", sides[1].pc.uuid);
+        assertSame(racing, sides[1].app);
+        // Beside a stream, whose side is given, nothing trades; and another PC has its game still to pick.
+        SplitScreenSetup.pick(sides, 1, pc("b"), false);
+        assertNull(sides[1].app);
+        assertEquals("b", sides[0].pc.uuid);
+        SplitScreenSetup.pick(sides, 0, pc("b"), true);
+        assertSame("the same again changes nothing", shooter, sides[0].app);
     }
 
     @Test

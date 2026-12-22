@@ -542,11 +542,14 @@ impl App {
                 other.take_split_size(size.0, size.1, kbps);
             }
         }
-        self.split_place_inputs();
         self.split_follow_keyboard();
-        // The first time both play, the selector asks who plays where.
+        // The first time both play, the selector asks who plays where, and the controllers go
+        // there as it closes.
         if first_start {
+            self.split_follow_pads();
             self.set_split_selector(true);
+        } else {
+            self.split_place_inputs();
         }
     }
 
@@ -1006,10 +1009,11 @@ impl App {
         }
     }
 
-    /// Moves every controller to the side the assignments give it.
-    fn split_place_inputs(&mut self) {
+    /// Gives every connected controller a side in the assignments, without moving it there.
+    /// Returns the controllers there are.
+    fn split_follow_pads(&mut self) -> Vec<u64> {
         let Some(split) = self.split.as_mut() else {
-            return;
+            return Vec::new();
         };
         let present: Vec<u64> = self
             .pads
@@ -1019,6 +1023,15 @@ impl App {
             .map(|p| u64::from(p.id.0))
             .collect();
         split.assignments.follow_pads(&present);
+        present
+    }
+
+    /// Moves every controller to the side the assignments give it.
+    fn split_place_inputs(&mut self) {
+        let present = self.split_follow_pads();
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
         let moves: Vec<(SDL_JoystickID, Side)> = present
             .iter()
             .filter_map(|id| {
@@ -1079,10 +1092,19 @@ impl App {
         if !split.assignments.place(input, side) {
             return;
         }
-        match input {
-            Input::Pad(id) => self.split_move_pad(SDL_JoystickID(id as u32), side),
-            Input::KeyboardMouse => {}
+        let Input::Pad(id) = input else {
+            return;
+        };
+        let pad = SDL_JoystickID(id as u32);
+        if split.selector {
+            // Only the choice moves while the selector is up, so it answers every press at once:
+            // handing a controller over closes and opens it again, which takes some a good part of
+            // a second. They go to their sides as it closes (`set_split_selector`).
+            self.pads.rumble_hello(pad);
+            split.other_pads.rumble_hello(pad);
+            return;
         }
+        self.split_move_pad(pad, side);
     }
 
     /// The bitrate share slider moved: each side asks its PC for its new share.
@@ -1222,6 +1244,9 @@ impl App {
             // The pointer is free to click Done while the selector is up.
             s.set_capture(window, !open);
             s.needs_redraw = true;
+        }
+        if !open {
+            self.split_place_inputs();
         }
     }
 

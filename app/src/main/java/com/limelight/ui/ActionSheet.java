@@ -657,7 +657,7 @@ public final class ActionSheet extends BottomSheetDialog {
     public static void keepSystemBarsHidden(android.app.Dialog dialog, android.app.Activity owner) {
         android.view.Window window = dialog.getWindow();
         // Over a whole split screen the stream's own window says nothing of the bars yet; it never shows them.
-        boolean overBoth = owner instanceof StreamWindow && ((StreamWindow) owner).dialogToken() != null;
+        boolean overBoth = StreamWindow.dialogWindow(owner) != null;
         if (window == null || !overBoth
                 && !hidesSystemBars(ViewCompat.getRootWindowInsets(owner.getWindow().getDecorView()))) return;
         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());

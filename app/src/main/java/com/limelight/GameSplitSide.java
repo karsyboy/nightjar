@@ -94,8 +94,8 @@ public abstract class GameSplitSide extends Game {
     }
 
     @Override
-    public android.os.IBinder dialogToken() {
-        return splitStage == null ? null : splitStage.token();
+    public android.view.Window dialogWindow() {
+        return splitStage == null ? null : splitStage.window();
     }
 
     /** Made again in place: the stops on the way must not finish it (a root's finish ends the whole task). */

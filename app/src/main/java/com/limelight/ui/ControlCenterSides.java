@@ -76,7 +76,7 @@ final class ControlCenterSides {
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         hintAt.setMarginStart(spacing);
         container.addView(hint, hintAt);
-        setCompactChrome(false, edge, spacing);
+        setCompactChrome(false, edge, spacing, 0);
         place();
     }
 
@@ -92,9 +92,14 @@ final class ControlCenterSides {
         return offered ? pills[side] : null;
     }
 
-    void setCompactChrome(boolean low, int edge, int spacing) {
+    /** The switch stands over the tabs of a split screen's first page. */
+    boolean showing() {
+        return offered && !hidden;
+    }
+
+    void setCompactChrome(boolean low, int edge, int spacing, int above) {
         LinearLayout.LayoutParams outer = (LinearLayout.LayoutParams) container.getLayoutParams();
-        outer.setMargins(edge, 0, edge, low ? spacing / 2 : spacing);
+        outer.setMargins(edge, above, edge, low ? spacing / 2 : spacing);
         container.setLayoutParams(outer);
     }
 
@@ -126,7 +131,7 @@ final class ControlCenterSides {
     }
 
     private void place() {
-        container.setVisibility(offered && !hidden ? View.VISIBLE : View.GONE);
+        container.setVisibility(showing() ? View.VISIBLE : View.GONE);
         hint.setVisibility(capsShown ? View.VISIBLE : View.GONE);
     }
 }

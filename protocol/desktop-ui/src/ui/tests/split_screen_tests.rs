@@ -50,33 +50,6 @@ fn the_page_puts_one_pc_on_each_side_and_waits_for_two_games() {
     );
 }
 
-#[test]
-fn the_bitrate_is_automatic_or_the_settings_slider() {
-    let mut f = two_pcs();
-    let shows = |f: &Frames, text: &str| f.drawn.iter().any(|t| t == text);
-    assert!(shows(&f, "Automatic bitrate"));
-    assert!(!shows(&f, "Bitrate"), "no slider while it is automatic");
-    // Down from the top reaches the switch; A turns it off and starts from what Automatic gives.
-    press_down_to(&mut f, "Automatic bitrate");
-    f.press(Key::Enter);
-    f.settle();
-    let started = f.l.split_draft.bitrate_kbps;
-    assert!(started > 0);
-    assert!(shows(&f, "Bitrate"));
-    // The slider under it moves with left and right, and up and down leave it.
-    f.press(Key::ArrowDown);
-    f.settle();
-    let slider = f.ctx.memory(|m| m.focused()).expect("the slider");
-    f.press(Key::ArrowRight);
-    f.settle();
-    assert!(f.l.split_draft.bitrate_kbps > started);
-    let raised = f.l.split_draft.bitrate_kbps;
-    f.press(Key::ArrowDown);
-    f.settle();
-    assert_ne!(f.ctx.memory(|m| m.focused()), Some(slider));
-    assert_eq!(f.l.split_draft.bitrate_kbps, raised);
-}
-
 fn text_rect(f: &Frames, text: &str) -> Option<Rect> {
     f.placed
         .iter()
@@ -84,52 +57,175 @@ fn text_rect(f: &Frames, text: &str) -> Option<Rect> {
         .map(|(_, rect, _)| *rect)
 }
 
-/// Presses Down until the switch beside `label` has the selection.
-fn press_down_to(f: &mut Frames, label: &str) {
-    for _ in 0..12 {
-        let named = f
-            .ctx
-            .memory(|m| m.focused())
-            .and_then(|id| f.ctx.read_response(id))
-            .is_some_and(|r| {
-                text_rect(f, label).is_some_and(|t| r.rect.y_range().contains(t.center().y))
-            });
-        if named {
+/// The row or button with the focus.
+fn focused(f: &Frames) -> Rect {
+    f.ctx
+        .memory(|m| m.focused())
+        .and_then(|id| f.ctx.read_response(id))
+        .expect("something has the focus")
+        .rect
+}
+
+fn on(f: &Frames, text: &str) -> bool {
+    let row = focused(f);
+    text_rect(f, text).is_some_and(|t| {
+        // A bar's rail has the focus for its whole row, its name to the left of it.
+        row.contains(t.center())
+            || (text.starts_with("Bitrate") && row.y_range().contains(t.center().y))
+    })
+}
+
+/// Presses `key` until the row that says `text` has the focus.
+fn press_to(f: &mut Frames, key: Key, text: &str) {
+    for _ in 0..20 {
+        if on(f, text) {
             return;
         }
-        f.press(Key::ArrowDown);
+        f.press(key);
+        scrolled(f);
     }
-    panic!("Down does not reach {label}");
+    panic!("{key:?} does not reach {text}");
+}
+
+/// Lets the page come to rest where the focus took it.
+fn scrolled(f: &mut Frames) {
+    for _ in 0..12 {
+        f.settle();
+    }
+}
+
+fn with_games(f: &mut Frames) {
+    f.l.split_draft.sides[0].app = Some(1);
+    f.l.split_draft.sides[1].app = Some(7);
+}
+
+/// A window lower than the page: what the focus is on is always on the screen, below the top bar.
+#[test]
+fn a_controller_reaches_every_row_in_a_low_window() {
+    for size in [vec2(1280.0, 720.0), vec2(960.0, 540.0), vec2(600.0, 640.0)] {
+        let mut f = two_pcs();
+        with_games(&mut f);
+        f.l.split_draft.bitrate_kbps = 40_000;
+        f.size = size;
+        f.l.go(Screen::SplitScreen);
+        scrolled(&mut f);
+        assert!(
+            on(&f, "Start split screen"),
+            "a setup from last time is one press away"
+        );
+        let before = f.l.split_draft.clone();
+        press_to(&mut f, Key::ArrowUp, "Layout");
+        let mut rows = std::collections::BTreeSet::new();
+        for _ in 0..20 {
+            scrolled(&mut f);
+            let rect = focused(&f);
+            assert!(
+                rect.top() >= 76.0 && rect.bottom() <= size.y,
+                "{rect:?} is off a {size:?} window"
+            );
+            rows.insert(format!("{:?}", f.ctx.memory(|m| m.focused())));
+            if on(&f, "Start split screen") {
+                break;
+            }
+            f.press(Key::ArrowDown);
+        }
+        assert!(on(&f, "Start split screen"));
+        // Five rows for the screen, a side's five (both sides' in one column), and Start.
+        let expected = if size.x < 720.0 { 16 } else { 11 };
+        assert_eq!(rows.len(), expected, "{size:?}");
+        assert_eq!(f.l.split_draft, before, "walking past a control leaves it");
+        let commands = f.press(Key::Enter);
+        assert!(commands.iter().any(|c| matches!(c, Command::StartSplit(_))));
+    }
 }
 
 #[test]
-fn a_controller_walks_the_whole_page_to_start() {
+fn a_new_setup_starts_on_the_game_and_the_sides_are_beside_each_other() {
+    let mut f = two_pcs();
+    assert!(on(&f, "Pick a game"), "the first thing missing");
+    // A opens the games, A again takes one, and the focus is back on the row.
+    f.press(Key::Enter);
+    f.press(Key::ArrowDown);
+    f.press(Key::Enter);
+    assert_eq!(f.l.split_draft.sides[0].app, Some(2));
+    assert!(on(&f, "Puzzle"));
+    f.press(Key::ArrowRight);
+    assert!(
+        on(&f, "Pick a game"),
+        "the other side's, one press to the right"
+    );
+    f.press(Key::Enter);
+    f.press(Key::Enter);
+    assert_eq!(f.l.split_draft.sides[1].app, Some(7));
+    press_to(&mut f, Key::ArrowDown, "Start split screen");
+    let commands = f.press(Key::Enter);
+    assert!(commands.iter().any(|c| matches!(c, Command::StartSplit(_))));
+}
+
+#[test]
+fn b_closes_an_open_list_and_then_leaves_the_page() {
+    let mut f = two_pcs();
+    f.press(Key::Enter);
+    assert!(f.drawn.iter().any(|t| t == "Racing"), "the list is open");
+    f.press(Key::Escape);
+    assert_eq!(f.l.screen, Screen::SplitScreen, "only the list closed");
+    assert!(!f.drawn.iter().any(|t| t == "Racing"));
+    assert!(on(&f, "Pick a game"));
+    assert_eq!(f.l.split_draft.sides[0].app, None);
+    f.press(Key::Escape);
+    assert_ne!(f.l.screen, Screen::SplitScreen);
+}
+
+#[test]
+fn start_goes_to_what_is_missing() {
     let mut f = two_pcs();
     f.l.split_draft.sides[0].app = Some(1);
-    f.l.split_draft.sides[1].app = Some(7);
-    f.l.split_draft.bitrate_kbps = 40_000;
     f.settle();
-    let before = f.l.split_draft.clone();
-    let mut commands = Vec::new();
-    for _ in 0..40 {
-        f.press(Key::ArrowDown);
-        f.settle();
-        let on_start = f
-            .ctx
-            .memory(|m| m.focused())
-            .and_then(|id| f.ctx.read_response(id))
-            .zip(text_rect(&f, "Start split screen"))
-            .is_some_and(|(r, t)| r.rect.contains(t.center()));
-        if on_start {
-            commands = f.press(Key::Enter);
-            break;
-        }
-    }
-    assert_eq!(f.l.split_draft, before, "walking past a control leaves it");
-    assert!(
-        commands.iter().any(|c| matches!(c, Command::StartSplit(_))),
-        "Down reaches Start split screen"
+    press_to(&mut f, Key::ArrowDown, "Start split screen");
+    let commands = f.press(Key::Enter);
+    assert!(!commands.iter().any(|c| matches!(c, Command::StartSplit(_))));
+    assert!(on(&f, "Pick a game"));
+}
+
+/// Both bars are one thing to land on, moved with left and right; nothing takes typed numbers.
+#[test]
+fn the_bars_move_with_left_and_right_and_have_no_number_to_type() {
+    let mut f = two_pcs();
+    with_games(&mut f);
+    f.settle();
+    let shows = |f: &Frames, text: &str| f.drawn.iter().any(|t| t == text);
+    assert!(!shows(&f, "Bitrate"), "no bar while it is automatic");
+    press_to(&mut f, Key::ArrowUp, "Automatic bitrate");
+    f.press(Key::Enter);
+    let started = f.l.split_draft.bitrate_kbps;
+    assert!(started > 0, "from what Automatic gives");
+    f.press(Key::ArrowDown);
+    assert!(on(&f, "Bitrate"));
+    f.press(Key::ArrowRight);
+    let raised = f.l.split_draft.bitrate_kbps;
+    assert!(raised > started);
+    f.press(Key::ArrowDown);
+    assert!(on(&f, "Bitrate share"), "one step down is the next row");
+    f.press(Key::ArrowLeft);
+    assert_eq!(f.l.split_draft.share, 45);
+    f.press(Key::ArrowRight);
+    f.press(Key::ArrowRight);
+    assert_eq!(f.l.split_draft.share, 55);
+    f.press(Key::Enter);
+    assert!(!crate::ui::numpad::is_open(&f.ctx));
+    f.frame(vec![egui::Event::Text("7".into())]);
+    f.settle();
+    assert_eq!(
+        (f.l.split_draft.share, f.l.split_draft.bitrate_kbps),
+        (55, raised)
     );
+    // The bar follows the pointer too.
+    let rail = focused(&f);
+    f.click_at(
+        pos2(rail.right() - 2.0, rail.center().y),
+        egui::PointerButton::Primary,
+    );
+    assert_eq!(f.l.split_draft.share, 90);
 }
 
 #[test]
@@ -176,17 +272,30 @@ fn split_screen_page_screenshots() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut f = two_pcs();
     f.shots = true;
+    f.size = vec2(1280.0, 800.0);
     f.settle();
     f.shoot(&dir, "split-setup-empty");
-    f.l.split_draft.sides[0].app = Some(1);
-    f.l.split_draft.sides[1].app = Some(7);
-    f.l.split_draft.layout = nightjar_policy::split_screen::Layout::TopBottom;
+    f.press(Key::Enter);
+    f.shoot(&dir, "split-setup-list");
+    f.press(Key::Escape);
+    with_games(&mut f);
     f.l.split_draft.share = 65;
+    f.l.go(Screen::SplitScreen);
     f.settle();
     f.shoot(&dir, "split-setup-ready");
     f.l.split_draft.bitrate_kbps = 60_000;
     f.settle();
+    press_to(&mut f, Key::ArrowUp, "Bitrate");
     f.shoot(&dir, "split-setup-bitrate");
+    f.size = vec2(600.0, 900.0);
+    f.l.split_draft.layout = nightjar_policy::split_screen::Layout::TopBottom;
+    f.settle();
+    f.shoot(&dir, "split-setup-narrow");
+    f.size = vec2(1280.0, 800.0);
+    f.l.settings.language = crate::config::Language::German;
+    f.settle();
+    f.shoot(&dir, "split-setup-german");
+    f.l.settings.language = crate::config::Language::English;
     f.l.go(Screen::Home);
     f.size = vec2(1280.0, 800.0);
     f.settle();
