@@ -3,8 +3,8 @@ package com.limelight;
 import android.app.Dialog;
 import android.content.Intent;
 import android.os.Handler;
-import android.os.IBinder;
 import android.os.Looper;
+import android.view.Window;
 
 import java.util.ArrayDeque;
 
@@ -49,9 +49,9 @@ final class SplitStage {
         return screen != null || game.split.alone();
     }
 
-    /** The window token a dialog of this side's stands on, or null for its own half. */
-    IBinder token() {
-        return screen == null ? null : screen.getWindow().getAttributes().token;
+    /** The window a dialog of this side's stands on, or null for its own half. */
+    Window window() {
+        return screen == null ? null : screen.getWindow();
     }
 
     /** Runs {@code show} once dialogs stand over the whole screen: now, if they do. */

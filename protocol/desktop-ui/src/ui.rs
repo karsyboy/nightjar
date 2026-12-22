@@ -117,6 +117,9 @@ pub struct Launcher {
     pub profiles: Profiles,
     /// The split screen setup page's choices, kept while Nightjar runs.
     pub split_draft: split_screen::SplitDraft,
+    /// The setup page's row whose choices are open, and the side the focus was last on.
+    split_pick: Option<split_screen::Pick>,
+    split_column: nightjar_policy::split_screen::Side,
     pub network: crate::network_types::Network,
     pub ssid_supported: bool,
     home_wifi_name: String,
@@ -439,6 +442,8 @@ impl Launcher {
             home_ready: false,
             no_pcs: false,
             split_draft: Default::default(),
+            split_pick: None,
+            split_column: nightjar_policy::split_screen::Side::First,
             paired_notice: None,
             home_root: false,
             header_width: 0.0,
@@ -647,8 +652,11 @@ impl Launcher {
         if self.screen != Screen::AllGames {
             self.library_popover = None;
         }
+        if self.screen != Screen::SplitScreen {
+            self.split_pick = None;
+        }
         let menu_open = egui::Popup::is_any_open(&ctx);
-        let popover_open = self.library_popover.is_some();
+        let popover_open = self.library_popover.is_some() || self.split_pick.is_some();
         let numpad_open = numpad::is_open(&ctx);
         let work_dialog_open = self.work_ui.has_open_dialog();
         let escape = ctx.input(|i| i.key_pressed(Key::Escape))
@@ -875,6 +883,7 @@ impl Launcher {
             && !self.panel_is_up(&view)
             && !egui::Popup::is_any_open(&ctx)
             && self.library_popover.is_none()
+            && self.split_pick.is_none()
             && !numpad::is_open(&ctx)
         {
             crate::gui::tv_focus(&ctx, focus_before);

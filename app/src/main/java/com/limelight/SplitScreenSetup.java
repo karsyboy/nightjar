@@ -59,6 +59,8 @@ public final class SplitScreenSetup {
     private Runnable showBitrate = () -> {};
     private int share = 50;
     private final Side[] sides = {new Side(), new Side()};
+    /** Each side's rows, written again after a pick that changed both. */
+    private final List<Runnable> showSides = new ArrayList<>();
 
     private SplitScreenSetup(Activity activity, List<ComputerDetails> pcs, String uniqueId, Runnable beforeStart) {
         this.activity = activity;
@@ -145,6 +147,7 @@ public final class SplitScreenSetup {
     }
 
     private void fill() {
+        showSides.clear();
         sheet.clearActions();
         sheet.setSubtitle(activity.getString(beforeStart == null ? R.string.split_screen_summary : R.string.split_screen_add_help));
         LinearLayout screen = sheet.addRowGroup();
@@ -263,6 +266,28 @@ public final class SplitScreenSetup {
         return 10 + position * 5;
     }
 
+    /**
+     * A PC picked for a side. With {@code trades}, the other side's PC trades places with this side's, its game and profile
+     * with it: a PC plays on one side only, and there may be no third one to pick.
+     */
+    static void pick(Side[] sides, int index, ComputerDetails pc, boolean trades) {
+        Side here = sides[index], there = sides[1 - index];
+        if (here.pc != null && here.pc.uuid.equals(pc.uuid)) return;
+        if (trades && there.pc != null && there.pc.uuid.equals(pc.uuid)) {
+            ComputerDetails otherPc = here.pc;
+            NvApp otherApp = here.app;
+            String otherProfile = here.profile;
+            here.app = there.app;
+            here.profile = there.profile;
+            there.pc = otherPc;
+            there.app = otherApp;
+            there.profile = otherProfile;
+        } else {
+            here.app = null;
+        }
+        here.pc = pc;
+    }
+
     private void fillSide(int index) {
         Side side = sides[index];
         sheet.addSection(sideName(index));
@@ -281,12 +306,9 @@ public final class SplitScreenSetup {
                     (pc.state == ComputerDetails.State.ONLINE ? sheet.addAction(icon, pc.displayName())
                             : sheet.addAction(icon, pc.displayName(), activity.getString(R.string.pc_offline)))
                             .setOnClickListener(c -> {
-                                if (side.pc == null || !side.pc.uuid.equals(pc.uuid)) side.app = null;
-                                side.pc = pc;
+                                pick(sides, index, pc, beforeStart == null);
                                 sheet.goBack();
-                                pcRow.setValue(pc.displayName());
-                                gameRow.setValue(side.app == null ? activity.getString(R.string.split_screen_pick_game)
-                                        : side.app.getAppName());
+                                showSides.forEach(Runnable::run);
                             });
                 }
             }));
@@ -317,6 +339,11 @@ public final class SplitScreenSetup {
         }
         StreamProfiles.Snapshot profiles = StreamProfiles.load(activity);
         MenuRow profileRow = sheet.addStatusRow(group, activity.getString(R.string.profiles_subtitle), profileName(profiles, side));
+        showSides.add(() -> {
+            pcRow.setValue(side.pc == null ? activity.getString(R.string.split_screen_pick_pc) : side.pc.displayName());
+            gameRow.setValue(side.app == null ? activity.getString(R.string.split_screen_pick_game) : side.app.getAppName());
+            profileRow.setValue(profileName(profiles, side));
+        });
         profileRow.setOnClickListener(v -> sheet.showActionPage(v, activity.getString(R.string.profiles_subtitle), () -> {
             sheet.setSubtitle(activity.getString(R.string.split_screen_profile_help));
             sheet.addAction(side.profile == null ? R.drawable.ic_check : 0,
