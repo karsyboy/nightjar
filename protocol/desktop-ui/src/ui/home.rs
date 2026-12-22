@@ -617,12 +617,11 @@ impl Launcher {
                 let reserve = if !with_actions {
                     0.0
                 } else if compact {
-                    168.0
+                    112.0
                 } else {
                     chrome::capsule_width(ui, tr("View"))
                         + chrome::capsule_width(ui, tr("All games"))
-                        + chrome::capsule_width(ui, tr("Split screen"))
-                        + 2.0 * space::S
+                        + space::S
                 };
                 if let Some(row) = row {
                     self.library_heading(ui, name, row, (ui.available_width() - reserve).max(0.0));
@@ -670,11 +669,6 @@ impl Launcher {
                         if all.clicked() {
                             self.library_filter = console::LibraryFilter::All;
                             self.open(Screen::AllGames);
-                        }
-                        let split = action(ui, Icon::Split, tr("Split screen"));
-                        self.focus_item(&split, "home-split-screen", false);
-                        if split.clicked() {
-                            self.open(Screen::SplitScreen);
                         }
                     });
                 }

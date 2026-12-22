@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="split_screen">Écran partagé</string>
-    <string name="split_screen_row">Deux PC sur un écran</string>
     <string name="split_screen_summary">Deux jeux de deux PC sur un écran. Chaque côté diffuse la moitié de la définition choisie ici et une part du débit.</string>
     <string name="split_screen_add_help">Jouez au jeu d’un second PC à côté de celui-ci : cette diffusion garde sa moitié.</string>
     <string name="split_screen_needs_two">L’écran partagé nécessite deux PC appairés. Appairez d’abord un autre PC.</string>
@@ -17,7 +16,6 @@
     <string name="split_screen_layout_help">Côte à côte coupe l’écran verticalement au milieu ; haut et bas le coupe horizontalement.</string>
     <string name="split_screen_resolution_own">Celle de l’écran (%1$d×%2$d)</string>
     <string name="split_screen_resolution_help">Celle de tout l’écran : chaque côté en diffuse la moitié.</string>
-    <string name="split_screen_bitrate_help">Celui de tout l’écran, partagé par les deux côtés. Automatique donne celui avec lequel démarrerait une diffusion de tout l’écran.</string>
     <string name="split_screen_share">Répartition du débit</string>
     <string name="split_screen_pick_pc">Choisir un PC</string>
     <string name="split_screen_pick_game">Choisir un jeu</string>

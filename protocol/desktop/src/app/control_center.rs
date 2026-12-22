@@ -65,6 +65,15 @@ impl Navigation {
         false
     }
 
+    /// Split screen: the left stick's click shows the other side, on the first page only.
+    pub(crate) fn other_side(&mut self, button: SDL_GamepadButton) -> bool {
+        let asked = button == SDL_GAMEPAD_BUTTON_LEFT_STICK && self.page == Page::Grid;
+        if asked {
+            self.center.request_other_side();
+        }
+        asked
+    }
+
     fn change(&mut self, ctx: &egui::Context, next: Page) {
         if next == Page::Grid {
             self.center.restore_focus(ctx);
@@ -304,6 +313,7 @@ pub(crate) fn show_page(
         input: overlay.input,
         sub_page: true,
         side: split_side(ctx, s),
+        sides: overlay.split_card.as_ref().map(|card| card.switch()),
     };
     let menu_focus = &mut overlay.menu.focus;
     center::show(
@@ -366,11 +376,6 @@ pub(crate) fn show(
     let (heading, line, telemetry_dot) = if overlay.menu.page == stream_menu::Page::Grid {
         let (h, mode_line) = s.menu_header();
         let (telemetry, dot) = telemetry_header(s, &mode_line);
-        // Split screen: the side it acts on comes first, as its half is outlined.
-        let h = match overlay.split_card.as_ref() {
-            Some(card) => format!("{} · {h}", tr(card.current.label(card.layout))),
-            None => h,
-        };
         (h, telemetry, dot)
     } else {
         (
@@ -387,8 +392,12 @@ pub(crate) fn show(
         input: overlay.input,
         sub_page: overlay.menu.page != stream_menu::Page::Grid,
         side: split_side(ctx, s),
+        sides: overlay.split_card.as_ref().map(|card| card.switch()),
     };
-    let swap = pads.swap_face_buttons;
+    let mut side_chosen = None;
+    let swap = overlay
+        .split_driver
+        .map_or(pads.swap_face_buttons, |hands| hands.swap_face_buttons);
     let mut host = pages::Host {
         ctx,
         window,
@@ -423,6 +432,7 @@ pub(crate) fn show(
         &mut overlay.menu,
         swap,
         overlay.disconnect_quits,
+        &mut side_chosen,
         |ui, input| {
             host.page(ui, input);
             host.next.take()
@@ -434,6 +444,12 @@ pub(crate) fn show(
         host.slider_drawn,
         host.audio_fold_drawn,
     );
+    if let Some(side) = side_chosen {
+        overlay.split_action = Some(nightjar_desktop_ui::ui::split_screen::CardAction::ShowSide(
+            side,
+        ));
+        s.needs_redraw = true;
+    }
     if !audio_fold_drawn {
         overlay.controller_audio.on_fold_closed();
     }
@@ -482,6 +498,7 @@ fn back(page: &Page, pending_command: &mut Option<usize>) -> Option<Page> {
 
 /// Draw the live menu and apply navigation before returning a confirmed way out to the session.
 /// The caller supplies the stream's cards and rows, never the confirmation handling.
+#[allow(clippy::too_many_arguments)]
 fn drawer(
     ctx: &egui::Context,
     dock: &Dock,
@@ -489,6 +506,7 @@ fn drawer(
     menu: &mut Navigation,
     swap: bool,
     disconnect_quits: bool,
+    side_chosen: &mut Option<nightjar_policy::split_screen::Side>,
     body: impl FnOnce(&mut egui::Ui, pages::Input<'_>) -> Option<Page>,
 ) -> Option<Leave> {
     menu.hotkeys.clear();
@@ -566,6 +584,7 @@ fn drawer(
             };
         },
     );
+    *side_chosen = shown.side;
     let clicked = clicked.or(shown.scrim_clicked.then_some(Leave::Close));
     // Controller shortcuts always ask, as does any disconnect that would quit the game.
     match clicked.or(button) {

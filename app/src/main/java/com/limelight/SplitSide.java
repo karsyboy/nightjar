@@ -1,5 +1,6 @@
 package com.limelight;
 
+import android.app.Dialog;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -16,12 +17,15 @@ import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Window;
 
 import com.limelight.binding.input.ControllerHandler;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -30,8 +34,9 @@ import java.util.Map;
 /**
  * A split screen side's link to the other side, in that side's process (see {@link SplitScreen}): it
  * binds {@link SplitScreenService}, keeps which inputs are this side's, hands the other side's input
- * straight to it, plays the input the other side hands here, and tells the stream when the other side
- * ended or the bitrate share moved. Main thread only.
+ * straight to it, plays the input the other side hands here, tells the stream when the other side ended or
+ * the bitrate share moved, and shares the one Control Center with the other side: it shows one side at a time, driven
+ * by the inputs of the side that opened it, while the other side's inputs play on. Main thread only.
  */
 final class SplitSide implements ServiceConnection {
     /** Who an input belongs to: no side said, so whichever side receives it plays it. */
@@ -51,10 +56,16 @@ final class SplitSide implements ServiceConnection {
     private boolean selector;
     private boolean alone;
     private int[] ownPads = new int[0];
+    private String[] games = {"", ""};
+    /** The side the one Control Center shows and the side whose inputs drive it, or NO_SIDE. */
+    private int panel = SplitScreenService.NO_SIDE, driver = SplitScreenService.NO_SIDE;
+    private boolean panelMovesHere;
+    private final SplitDialogInput dialogInput;
 
     SplitSide(GameSplitSide game) {
         this.game = game;
         this.side = SplitScreen.side(game.getIntent());
+        this.dialogInput = new SplitDialogInput(game);
         this.share = game.getIntent().getIntExtra(SplitScreen.EXTRA_SHARE, 50);
         this.alone = game.getIntent().getBooleanExtra(SplitScreen.EXTRA_ALONE, false);
         readPlaced(game.getIntent().getStringExtra(SplitScreen.EXTRA_PLACED));
@@ -95,6 +106,7 @@ final class SplitSide implements ServiceConnection {
         hello.putInt(SplitScreen.EXTRA_SHARE, share);
         hello.putString(SplitScreen.EXTRA_PLACED, game.getIntent().getStringExtra(SplitScreen.EXTRA_PLACED));
         hello.putBoolean(SplitScreen.EXTRA_SELECTOR, game.getIntent().getBooleanExtra(SplitScreen.EXTRA_SELECTOR, false));
+        hello.putString(SplitScreenService.KEY_GAMES, game.getIntent().getStringExtra(Game.EXTRA_APP_NAME));
         Message msg = Message.obtain(null, SplitScreenService.MSG_HELLO, side, 0);
         msg.replyTo = mine;
         msg.setData(hello);
@@ -112,8 +124,12 @@ final class SplitSide implements ServiceConnection {
     }
 
     private void send(int what, int arg1, Bundle data) {
+        send(what, arg1, 0, data);
+    }
+
+    private void send(int what, int arg1, int arg2, Bundle data) {
         if (coordinator == null) return;
-        Message msg = Message.obtain(null, what, arg1, 0);
+        Message msg = Message.obtain(null, what, arg1, arg2);
         if (data != null) msg.setData(data);
         try {
             coordinator.send(msg);
@@ -142,6 +158,37 @@ final class SplitSide implements ServiceConnection {
         return share;
     }
 
+    /** What a side plays, for its name in the Control Center; empty until it said so. */
+    String gameOf(int which) {
+        return games[which] == null ? "" : games[which];
+    }
+
+    /** This side's Control Center opened: the one there is, so the other side's closes. */
+    void panelOpened() {
+        if (alone) return;
+        if (!panelMovesHere) driver = side;
+        panelMovesHere = false;
+        panel = side;
+        send(SplitScreenService.MSG_PANEL, side, 1, null);
+    }
+
+    /** This side's Control Center, and whatever it opened, closed. */
+    void panelClosed() {
+        dialogInput.reset();
+        if (panel == side) {
+            panel = SplitScreenService.NO_SIDE;
+            driver = SplitScreenService.NO_SIDE;
+        }
+        send(SplitScreenService.MSG_PANEL, side, 0, null);
+    }
+
+    /** Shows the other side in the open Control Center, on {@code tab}: this side's closes once it does. */
+    void showOtherInPanel(String tab) {
+        Bundle data = new Bundle();
+        data.putString(SplitScreenService.KEY_TAB, tab);
+        send(SplitScreenService.MSG_PANEL_SHOW, 1 - side, data);
+    }
+
     boolean selectorOpen() {
         return selector;
     }
@@ -167,6 +214,13 @@ final class SplitSide implements ServiceConnection {
                 return true;
             case SplitScreenService.MSG_INPUT:
                 play(msg.getData());
+                return true;
+            case SplitScreenService.MSG_PANEL_SHOW:
+                panelMovesHere = true;
+                if (!game.menuActions.showStreamMenuOn(msg.getData().getString(SplitScreenService.KEY_TAB))) {
+                    panelMovesHere = false;
+                    panelClosed();
+                }
                 return true;
             default:
                 return false;
@@ -201,6 +255,11 @@ final class SplitSide implements ServiceConnection {
             if (!alone) game.splitShareChanged();
         }
         selector = newSelector;
+        String[] newGames = data.getStringArray(SplitScreenService.KEY_GAMES);
+        if (newGames != null && newGames.length == 2) games = newGames;
+        panel = data.getInt(SplitScreenService.KEY_PANEL, SplitScreenService.NO_SIDE);
+        driver = data.getInt(SplitScreenService.KEY_DRIVER, SplitScreenService.NO_SIDE);
+        if (panel == 1 - side) game.menuActions.closeStreamMenu();
         game.splitStateChanged();
     }
 
@@ -277,13 +336,33 @@ final class SplitSide implements ServiceConnection {
         return ANY;
     }
 
+    /** The side an input of {@code owner}'s goes to: the Control Center's while it drives that, its own otherwise. */
+    private int targetOf(int owner) {
+        return panel != SplitScreenService.NO_SIDE && owner == driver ? panel : owner;
+    }
+
+    /** Whether an input of {@code owner}'s that is for this side goes to the menu or dialog open here, not to the game. */
+    private boolean forDialog(int owner) {
+        return game.menuActions.streamDialogOpen() && (panel != side || owner == driver);
+    }
+
     /**
-     * Hands an event that is the other side's over to it. Returns whether it is the other side's: such
-     * an event never plays here, even when the other side cannot be reached.
+     * Takes an event a window here received to where it belongs: the other side's process, or this side's game or
+     * open dialog when the other of the two received it. Returns whether it was taken: such an event never plays in
+     * the window that received it, even when the other side cannot be reached.
      */
-    boolean forward(InputEvent event) {
+    boolean route(InputEvent event, boolean fromDialog) {
         int owner = ownerOf(event);
-        if (owner == ANY || owner == side) return false;
+        if (owner == ANY) return false;
+        // The pointer acts on the window under it.
+        boolean pointer = event.isFromSource(InputDevice.SOURCE_CLASS_POINTER);
+        if (fromDialog && pointer) return false;
+        if ((pointer ? owner : targetOf(owner)) == side) {
+            boolean toDialog = forDialog(owner) && !pointer;
+            if (toDialog == fromDialog) return false;
+            deliver(event, toDialog);
+            return true;
+        }
         if (peer != null) {
             Bundle data = new Bundle();
             data.putParcelable(SplitScreenService.KEY_EVENT, (Parcelable) event);
@@ -301,11 +380,41 @@ final class SplitSide implements ServiceConnection {
     private void play(Bundle data) {
         data.setClassLoader(InputEvent.class.getClassLoader());
         Parcelable event = data.getParcelable(SplitScreenService.KEY_EVENT);
-        if (event instanceof KeyEvent) {
+        if (!(event instanceof InputEvent)) return;
+        InputEvent input = (InputEvent) event;
+        int owner = ownerOf(input);
+        deliver(input, owner != ANY && forDialog(owner) && !input.isFromSource(InputDevice.SOURCE_CLASS_POINTER));
+    }
+
+    private void deliver(InputEvent event, boolean toDialog) {
+        if (toDialog) {
+            dialogInput.send(event);
+        } else if (event instanceof KeyEvent) {
             game.playForwardedKey((KeyEvent) event);
         } else if (event instanceof MotionEvent) {
             game.playForwardedMotion((MotionEvent) event);
         }
+    }
+
+    /**
+     * Has {@code dialog} ask {@link #route} about each key and stick first: its window gets every controller's while
+     * it has the focus, and the side that did not open it plays on.
+     */
+    void watch(Dialog dialog) {
+        Window window = dialog.getWindow();
+        if (window == null || window.getCallback() == null) return;
+        Window.Callback own = window.getCallback();
+        window.setCallback((Window.Callback) Proxy.newProxyInstance(Window.Callback.class.getClassLoader(),
+                new Class<?>[] {Window.Callback.class}, (proxy, method, args) -> {
+                    String name = method.getName();
+                    if ((name.equals("dispatchKeyEvent") || name.equals("dispatchGenericMotionEvent"))
+                            && route((InputEvent) args[0], true)) return true;
+                    try {
+                        return method.invoke(own, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }));
     }
 
     /** The other side ended: this one reconnects across the whole screen, at the whole bitrate. */

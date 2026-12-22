@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="split_screen">Розділений екран</string>
-    <string name="split_screen_row">Два ПК на одному екрані</string>
     <string name="split_screen_summary">Дві гри з двох ПК на одному екрані. Кожна сторона передає половину вибраної тут роздільності й частку бітрейту.</string>
     <string name="split_screen_add_help">Грайте в гру з другого ПК поруч із цією: цей потік збереже свою половину.</string>
     <string name="split_screen_needs_two">Для розділеного екрана потрібні два сполучені ПК. Спершу сполучіть ще один ПК.</string>
@@ -17,7 +16,6 @@
     <string name="split_screen_layout_help">«Поруч» ділить екран навпіл по вертикалі, «згори й знизу» — по горизонталі.</string>
     <string name="split_screen_resolution_own">Власна роздільність екрана (%1$d×%2$d)</string>
     <string name="split_screen_resolution_help">Роздільність усього екрана: кожна сторона передає її половину.</string>
-    <string name="split_screen_bitrate_help">Бітрейт усього екрана, спільний для обох сторін. «Автоматично» — той, з якого почав би потік усього екрана.</string>
     <string name="split_screen_share">Розподіл бітрейту</string>
     <string name="split_screen_pick_pc">Виберіть ПК</string>
     <string name="split_screen_pick_game">Виберіть гру</string>

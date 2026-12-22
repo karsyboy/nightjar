@@ -24,7 +24,8 @@ import java.util.List;
  * Split screen's coordinator, in the app's main process (see {@link SplitScreen}): both sides bind it.
  * It keeps who plays where, with the shared rules, follows the pads that come and go, and gives each
  * side the other's messenger, so a side that receives the other's input hands it straight over. It
- * also tells a side when the other ended, and keeps the bitrate share and the selector open or shut.
+ * also tells a side when the other ended, and keeps the bitrate share, the selector open or shut, and
+ * the side the one Control Center shows.
  */
 public class SplitScreenService extends Service implements InputManager.InputDeviceListener {
     /** Side to here: {@code arg1} the side, {@code replyTo} its messenger, the data its split extras. */
@@ -43,6 +44,13 @@ public class SplitScreenService extends Service implements InputManager.InputDev
     static final int MSG_ALONE = 7;
     /** Side to side: an input event ({@link #KEY_EVENT}) that belongs to the receiving side. */
     static final int MSG_INPUT = 8;
+    /** Side to here: side {@code arg1}'s Control Center opened ({@code arg2} 1) or closed (0). */
+    static final int MSG_PANEL = 9;
+    /** Side to here, then here to side {@code arg1}: show that side in the open Control Center, on {@link #KEY_TAB}. */
+    static final int MSG_PANEL_SHOW = 10;
+
+    /** No side: the Control Center is closed. */
+    static final int NO_SIDE = -1;
 
     static final String KEY_PLACED = "placed";
     static final String KEY_PEER = "peer";
@@ -51,6 +59,10 @@ public class SplitScreenService extends Service implements InputManager.InputDev
     static final String KEY_PADS = "pads";
     static final String KEY_INPUT = "input";
     static final String KEY_EVENT = "event";
+    static final String KEY_GAMES = "games";
+    static final String KEY_PANEL = "panel";
+    static final String KEY_DRIVER = "driver";
+    static final String KEY_TAB = "tab";
 
     private final Messenger[] sides = new Messenger[2];
     private final boolean[] ended = new boolean[2];
@@ -58,6 +70,9 @@ public class SplitScreenService extends Service implements InputManager.InputDev
     private JSONArray placed;
     private int share = 50;
     private boolean selector;
+    private final String[] games = {"", ""};
+    /** The side the one Control Center shows, the side whose inputs drive it, and the side it was asked to show next. */
+    private int panel = NO_SIDE, driver = NO_SIDE, moving = NO_SIDE;
     private InputManager inputManager;
 
     @Override
@@ -85,6 +100,8 @@ public class SplitScreenService extends Service implements InputManager.InputDev
                 sides[side] = msg.replyTo;
                 ended[side] = false;
                 watchDeath(side, msg.replyTo);
+                games[side] = msg.getData().getString(KEY_GAMES, "");
+                if (panel == side) setPanel(NO_SIDE);
                 if (placed == null) {
                     Bundle data = msg.getData();
                     share = data.getInt(SplitScreen.EXTRA_SHARE, 50);
@@ -106,12 +123,36 @@ public class SplitScreenService extends Service implements InputManager.InputDev
                 selector = msg.arg1 == 1;
                 sendState();
                 return true;
+            case MSG_PANEL:
+                if (msg.arg2 == 1) {
+                    // Opened by a side itself, it is that side's to drive; moved here from the other, it keeps its driver.
+                    if (moving != side) driver = NO_SIDE;
+                    setPanel(side);
+                } else if (panel == side) {
+                    setPanel(NO_SIDE);
+                } else if (moving == side) {
+                    moving = NO_SIDE;
+                }
+                sendState();
+                return true;
+            case MSG_PANEL_SHOW:
+                if (panel != 1 - side || sides[side] == null) return true;
+                moving = side;
+                tell(side, MSG_PANEL_SHOW, msg.getData());
+                return true;
             case MSG_ENDED:
                 sideEnded(side);
                 return true;
             default:
                 return false;
         }
+    }
+
+    /** The Control Center shows {@code side} now, or closed ({@link #NO_SIDE}); the shared rules say who drives it. */
+    private void setPanel(int side) {
+        panel = side;
+        moving = NO_SIDE;
+        driver = SplitScreen.panelDriver(driver, side);
     }
 
     /** A side whose process goes without saying so (it crashed, or was killed) has ended all the same. */
@@ -128,6 +169,7 @@ public class SplitScreenService extends Service implements InputManager.InputDev
     private void sideEnded(int side) {
         sides[side] = null;
         ended[side] = true;
+        setPanel(NO_SIDE);
         if (sides[1 - side] != null) {
             // The other takes the whole screen, and every input with it.
             selector = false;
@@ -192,6 +234,9 @@ public class SplitScreenService extends Service implements InputManager.InputDev
             data.putInt(KEY_SHARE, share);
             data.putBoolean(KEY_SELECTOR, selector);
             data.putString(KEY_PADS, names.toString());
+            data.putStringArray(KEY_GAMES, games);
+            data.putInt(KEY_PANEL, panel);
+            data.putInt(KEY_DRIVER, driver);
             tell(side, MSG_STATE, data);
         }
     }

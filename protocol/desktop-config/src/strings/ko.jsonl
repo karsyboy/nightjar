@@ -2915,8 +2915,6 @@
 ["Press up or down on a controller to move it. Arrow keys move the keyboard and mouse.", "컨트롤러에서 위나 아래를 누르면 그 컨트롤러가 이동합니다. 화살표 키는 키보드와 마우스를 이동합니다."]
 ["Play a second PC's game beside this one: this stream keeps its half.", "두 번째 PC의 게임을 이 게임 옆에서 플레이합니다. 이 스트림은 절반을 유지합니다."]
 ["Who plays where", "누가 어디서 플레이하는지"]
-["This page acts on {}.", "이 페이지는 {}에 적용됩니다."]
-["Show the other side: {}", "다른 쪽 보기: {}"]
 ["End this side", "이쪽 끝내기"]
 ["The other side could not start.", "다른 쪽을 시작할 수 없습니다."]
 ["{} on {}", "{1}의 {0}"]

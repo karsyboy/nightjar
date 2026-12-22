@@ -502,6 +502,9 @@ pub(crate) struct StreamOverlay {
     pub(crate) split_connecting: Option<(SDL_FRect, String)>,
     /// Split screen's row in the Control Center, while both sides play.
     pub(crate) split_card: Option<ui::split_screen::CardView>,
+    /// Split screen: the controllers that drive the Control Center, where they are not the shown
+    /// side's own (`split::menu_pads`).
+    pub(crate) split_driver: Option<MenuHands>,
     /// The row's form for adding a second PC, on a stream that is not split.
     pub(crate) split_add: Option<ui::split_screen::AddView>,
     /// What that row asked for, for the app's next frame.
@@ -1580,8 +1583,10 @@ pub(crate) fn draw_overlay(
         // The tiles' buttons as the controllers in hand label them, none without one.
         nightjar_desktop_ui::stream_menu::set_pad_style(
             &gui.ctx,
-            (pads.connected_count() > 0)
-                .then(|| glyphs::Style::of_brands(pads.pads.iter().map(gamepad::Pad::brand))),
+            overlay
+                .split_driver
+                .unwrap_or_else(|| MenuHands::of(pads))
+                .style,
         );
     }
     // A stream started from the command line never drew the launcher, which loads these too.
@@ -2159,6 +2164,24 @@ pub(crate) fn split_half_points(ctx: &egui::Context, area: SDL_FRect) -> egui::R
         egui::pos2(area.x / ppp, area.y / ppp),
         egui::vec2(area.w / ppp, area.h / ppp),
     )
+}
+
+/// What the Control Center needs to know of the controllers that drive it.
+#[derive(Clone, Copy)]
+pub(crate) struct MenuHands {
+    /// How they label their buttons; None without one.
+    pub style: Option<glyphs::Style>,
+    pub swap_face_buttons: bool,
+}
+
+impl MenuHands {
+    pub(crate) fn of(pads: &Gamepads) -> Self {
+        Self {
+            style: (pads.connected_count() > 0)
+                .then(|| glyphs::Style::of_brands(pads.pads.iter().map(gamepad::Pad::brand))),
+            swap_face_buttons: pads.swap_face_buttons,
+        }
+    }
 }
 
 /// The statistics capsule's contents for a stream in this mode.

@@ -2,7 +2,6 @@
 <!-- Split screen: two games from two PCs on one screen (docs/split-screen.md). Worded as desktop Nightjar's. -->
 <resources>
     <string name="split_screen">Split screen</string>
-    <string name="split_screen_row">Two PCs on one screen</string>
     <string name="split_screen_summary">Two games from two PCs on one screen. Each side streams half of the resolution chosen here and a share of the bitrate.</string>
     <string name="split_screen_add_help">Play a second PC\'s game beside this one: this stream keeps its half.</string>
     <string name="split_screen_needs_two">Split screen needs two paired PCs. Pair another PC first.</string>
@@ -18,8 +17,6 @@
     <string name="split_screen_layout_help">Side by side cuts the screen down the middle; top and bottom cuts it across.</string>
     <string name="split_screen_resolution_own">Screen\'s own (%1$d×%2$d)</string>
     <string name="split_screen_resolution_help">The whole screen\'s: each side streams half of it.</string>
-    <string name="split_screen_bitrate_help">The whole screen\'s, shared by both sides. Automatic gives what a stream of the whole screen would start at.</string>
-    <string name="split_screen_mbps" translatable="false">%1$d Mbps</string>
     <string name="split_screen_share">Bitrate share</string>
     <string name="split_screen_share_value" translatable="false">%1$s %2$d%% · %3$s %4$d%%</string>
     <string name="split_screen_pick_pc">Pick a PC</string>

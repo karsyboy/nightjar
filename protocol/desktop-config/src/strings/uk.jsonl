@@ -2915,8 +2915,6 @@
 ["Press up or down on a controller to move it. Arrow keys move the keyboard and mouse.", "Натисніть угору або вниз на контролері, щоб перемістити його. Стрілки переміщують клавіатуру й мишу."]
 ["Play a second PC's game beside this one: this stream keeps its half.", "Грайте в гру з другого ПК поруч із цією: цей потік збереже свою половину."]
 ["Who plays where", "Хто де грає"]
-["This page acts on {}.", "Ця сторінка діє для: {}."]
-["Show the other side: {}", "Показати іншу сторону: {}"]
 ["End this side", "Завершити цю сторону"]
 ["The other side could not start.", "Не вдалося запустити іншу сторону."]
 ["{} on {}", "{0} на {1}"]

@@ -111,13 +111,19 @@ impl SplitDraft {
 /// The resolutions the page offers for the whole screen, after the screen's own.
 pub const RESOLUTIONS: [(u32, u32); 4] = [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)];
 
-/// The bitrate's words: Automatic, or Mbps.
-pub fn bitrate_label(kbps: u32) -> String {
-    if kbps == 0 {
-        tr("Automatic").to_owned()
-    } else {
-        format!("{} Mbps", kbps / 1000)
-    }
+/// What a stream of the whole screen starts at with the sides' settings: the higher of the two,
+/// where Automatic is turned off from.
+fn whole_screen_kbps(bases: &[Settings; 2], draft: &SplitDraft, screen: Display) -> u32 {
+    let (width, height) = draft.resolution.unwrap_or((screen.width, screen.height));
+    bases
+        .iter()
+        .map(|base| {
+            let mut whole = base.clone();
+            (whole.width, whole.height, whole.native_scale) = (width, height, 100);
+            stream_mode_default_bitrate(&whole, screen)
+        })
+        .max()
+        .unwrap_or_default()
 }
 
 /// The words of a layout, as both clients show them.
@@ -188,9 +194,17 @@ impl Launcher {
             id.and_then(|id| profiles.iter().find(|(p, _)| *p == id))
                 .map_or_else(|| tr(none).to_owned(), |(_, name)| name.clone())
         };
+        // Each side streams with its profile's settings, or the ones a stream would use now.
+        let bases = Side::BOTH.map(|side| {
+            let profile = self.split_draft.sides[side.index()].profile;
+            match profile.and_then(|id| self.profiles.entries.iter().find(|p| p.id == id)) {
+                Some(p) => p.settings.apply(&self.settings),
+                None => self.settings.clone(),
+            }
+        });
         let draft = &mut self.split_draft;
         section(ui, tr("Screen"));
-        row(
+        let layout_row = row(
             ui,
             "Layout",
             "Side by side cuts the screen down the middle; top and bottom cuts it across.",
@@ -234,30 +248,51 @@ impl Launcher {
                     .response
             },
         );
+        // As in Settings: an automatic bitrate, or one from the same slider.
+        let recommended = whole_screen_kbps(&bases, draft, screen);
+        let mut automatic = draft.bitrate_kbps == 0;
         row(
             ui,
-            "Bitrate",
+            "Automatic bitrate",
             "The whole screen's, shared by both sides. Automatic gives what a stream of the whole screen would start at.",
             |ui| {
-                let mut mbps = draft.bitrate_kbps / 1000;
-                let response = ui.add(
-                    egui::DragValue::new(&mut mbps)
-                        .range(0..=2000)
-                        .speed(5.0)
-                        .custom_formatter(|v, _| bitrate_label((v as u32) * 1000))
-                        .custom_parser(|text| {
-                            let text = text.trim().trim_end_matches("Mbps").trim();
-                            if text.eq_ignore_ascii_case(tr("Automatic")) {
-                                Some(0.0)
-                            } else {
-                                text.parse::<f64>().ok()
-                            }
-                        }),
-                );
-                draft.bitrate_kbps = mbps * 1000;
-                response
+                let r = toggle(ui, &mut automatic);
+                if r.changed() {
+                    draft.bitrate_kbps = if automatic { 0 } else { recommended };
+                }
+                r
             },
         );
+        if !automatic {
+            let pyrowave = bases.iter().any(|s| s.codec.is_pyrowave());
+            let max_mbps = crate::stream_overlay_widgets::slider_ceiling(
+                ui.ctx(),
+                nightjar_policy::bitrate::max_bitrate_kbps(pyrowave),
+                draft.bitrate_kbps,
+            ) as f32
+                / 1000.0;
+            let mut mbps = draft.bitrate_kbps as f32 / 1000.0;
+            row(
+                ui,
+                "Bitrate",
+                "Video bandwidth per second. Higher looks sharper; lower it if the stream stutters or drops frames.",
+                |ui| {
+                    let r = log_slider(
+                        ui,
+                        &mut mbps,
+                        0.5..=max_mbps,
+                        0.5,
+                        mbps_text,
+                        |rail| rail.logarithmic(true).step_by(0.5),
+                        |field| field.suffix(" Mbps").max_decimals(1).speed(0.5),
+                    );
+                    if r.changed() {
+                        draft.bitrate_kbps = (mbps * 1000.0).round() as u32;
+                    }
+                    r
+                },
+            );
+        }
         row(
             ui,
             "Bitrate share",
@@ -269,11 +304,14 @@ impl Launcher {
                             .font(regular(text::LABEL))
                             .color(ON_SURFACE),
                     );
-                    ui.spacing_mut().slider_width = 200.0;
-                    ui.add(
-                        egui::Slider::new(&mut draft.share, SHARE_MIN..=SHARE_MAX)
-                            .show_value(false)
-                            .step_by(f64::from(SHARE_STEP)),
+                    slider(
+                        ui,
+                        &mut draft.share,
+                        SHARE_MIN..=SHARE_MAX,
+                        f64::from(SHARE_STEP),
+                        percent,
+                        |rail| rail.step_by(f64::from(SHARE_STEP)),
+                        |field| field.suffix("%"),
                     )
                 })
                 .inner
@@ -376,7 +414,12 @@ impl Launcher {
         }
         ui.add_space(space::L);
         let ready = draft.setup();
-        ui.horizontal(|ui| {
+        // A controller starts on the page's first row.
+        self.focus_item(&layout_row, "split-layout", true);
+        // Under the rows' controls, where Down from the last of them goes.
+        let row = vec2(ui.available_width(), super::design_tokens::LAYOUT_TOUCH_MIN);
+        let end = egui::Layout::right_to_left(Align::Center);
+        ui.allocate_ui_with_layout(row, end, |ui| {
             let start = ui
                 .add_enabled_ui(ready.is_ok(), |ui| {
                     primary_button(ui, tr("Start split screen"))
@@ -535,23 +578,38 @@ pub fn selector(ctx: &egui::Context, view: &SelectorView) -> bool {
     done
 }
 
-/// Split screen's row in the Control Center: which side the page acts on, each side's game,
-/// and what can change during the stream.
+/// Split screen in the one Control Center both sides share: which side it shows, each side's
+/// game, and what can change during the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CardView {
     pub layout: Layout,
     /// The side the Control Center acts on now.
     pub current: Side,
-    /// Each side's game and PC.
+    /// Each side's game.
     pub sides: [String; 2],
     /// The first side's share of the bitrate, in percent.
     pub share: u8,
 }
 
+impl CardView {
+    /// The switch between the sides, over the Control Center's tabs.
+    pub fn switch(&self) -> super::control_center::SideSwitch<'_> {
+        super::control_center::SideSwitch {
+            sides: Side::BOTH.map(|side| {
+                (
+                    tr(side_label(side, self.layout)),
+                    self.sides[side.index()].as_str(),
+                )
+            }),
+            current: self.current,
+        }
+    }
+}
+
 /// What the Control Center's split screen row asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardAction {
-    /// Show this side's page: the Control Center then acts on it.
+    /// Show this side: the Control Center then acts on it.
     ShowSide(Side),
     /// Open the screen selector.
     Selector,
@@ -657,45 +715,39 @@ pub fn show_add_section(ui: &mut Ui, view: &mut AddView) -> Option<CardAction> {
     }
 }
 
-/// Draws split screen's row in the Control Center.
+/// Draws split screen's rows in the Control Center: what both sides share, and the shown side's end.
 pub fn show_section(ui: &mut Ui, view: &CardView) -> Option<CardAction> {
     use crate::glyphs::Icon as G;
     use crate::menu_style;
     let mut out = None;
-    menu_style::note(
-        ui,
-        &trf(
-            "This page acts on {}.",
-            &[&view.sides[view.current.index()]],
-        ),
-    );
-    let other = view.current.other();
-    if menu_style::action(
-        ui,
-        G::Screen,
-        &trf("Show the other side: {}", &[&view.sides[other.index()]]),
-        None,
-    )
-    .clicked()
-    {
-        out = Some(CardAction::ShowSide(other));
-    }
     if menu_style::action(ui, G::Controller, tr("Who plays where"), None).clicked() {
         out = Some(CardAction::Selector);
     }
     let mut share = view.share;
-    menu_style::row(ui, G::Sliders, &share_line(view.layout, share), |ui| {
-        ui.spacing_mut().slider_width = 160.0;
-        let response = ui.add(
-            egui::Slider::new(&mut share, SHARE_MIN..=SHARE_MAX)
-                .show_value(false)
-                .step_by(f64::from(SHARE_STEP)),
-        );
-        // The PCs hear of a new share once the slider settles, not at every step of a drag.
-        if share != view.share && (!response.dragged() || response.drag_stopped()) {
-            out = Some(CardAction::Share(share));
-        }
-    });
+    super::control_center_cards::stacked(
+        ui,
+        G::Sliders,
+        &format!(
+            "{} · {}",
+            tr("Bitrate share"),
+            share_line(view.layout, share)
+        ),
+        |ui, _| {
+            let response = slider(
+                ui,
+                &mut share,
+                SHARE_MIN..=SHARE_MAX,
+                f64::from(SHARE_STEP),
+                percent,
+                |rail| rail.step_by(f64::from(SHARE_STEP)),
+                |field| field.suffix("%"),
+            );
+            // The PCs hear of a new share once the slider settles, not at every step of a drag.
+            if share != view.share && (!response.dragged() || response.drag_stopped()) {
+                out = Some(CardAction::Share(share));
+            }
+        },
+    );
     if menu_style::action(ui, G::Leave, tr("End this side"), None).clicked() {
         out = Some(CardAction::EndSide(view.current));
     }

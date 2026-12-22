@@ -266,6 +266,12 @@ pub fn survivor(full: (u32, u32), fps: u32, profile_kbps: u32) -> SideStream {
     }
 }
 
+/// The side whose controllers drive the one Control Center both sides share: the side that opened
+/// it, until it closes, whichever side it shows meanwhile.
+pub fn panel_driver(driver: Option<Side>, shown: Side, open: bool) -> Option<Side> {
+    open.then(|| driver.unwrap_or(shown))
+}
+
 /// Why two PCs cannot share the screen, if they cannot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairRefusal {
@@ -489,7 +495,7 @@ pub const fn after_end(ended: Side, other_running: bool) -> AfterEnd {
 pub mod json {
     use super::{
         Assignments, Input, Layout, PairRefusal, SelectorPress, Side, check_pair, direction_press,
-        side_kbps, side_rects, side_size, survivor, total_kbps,
+        panel_driver, side_kbps, side_rects, side_size, survivor, total_kbps,
     };
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -531,6 +537,13 @@ pub mod json {
             present: Option<Vec<u64>>,
             #[serde(default)]
             place: Option<(String, usize)>,
+        },
+        /// Whose controllers drive the one Control Center, now that it shows a side or closed.
+        Panel {
+            #[serde(default)]
+            driver: Option<usize>,
+            shown: usize,
+            open: bool,
         },
     }
 
@@ -591,6 +604,18 @@ pub mod json {
                     "text": refusal.en(),
                 }),
             },
+            Request::Panel {
+                driver,
+                shown,
+                open,
+            } => {
+                let driver = panel_driver(
+                    driver.map(Side::from_index),
+                    Side::from_index(shown),
+                    open,
+                );
+                json!({ "driver": driver.map(Side::index) })
+            }
             Request::Direction { layout, dx, dy } => {
                 let press =
                     direction_press(Layout::from_key(&layout), dx, dy).map(|press| match press {
@@ -683,12 +708,34 @@ pub mod json {
             assert!(placed["empty_side"].is_null());
             assert_eq!(ask(r#"{"op":"what"}"#)["error"], "invalid");
         }
+
+        #[test]
+        fn the_control_center_keeps_its_driver_across_the_sides() {
+            assert_eq!(ask(r#"{"op":"panel","shown":1,"open":true}"#)["driver"], 1);
+            assert_eq!(
+                ask(r#"{"op":"panel","driver":0,"shown":1,"open":true}"#)["driver"],
+                0
+            );
+            assert!(
+                ask(r#"{"op":"panel","driver":0,"shown":1,"open":false}"#)["driver"].is_null()
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_side_that_opened_the_control_center_drives_it_until_it_closes() {
+        assert_eq!(panel_driver(None, Side::First, false), None);
+        let driver = panel_driver(None, Side::First, true);
+        assert_eq!(driver, Some(Side::First));
+        // It shows the other side now; who drives it stays.
+        assert_eq!(panel_driver(driver, Side::Second, true), Some(Side::First));
+        assert_eq!(panel_driver(driver, Side::Second, false), None);
+    }
 
     #[test]
     fn halves_follow_the_cut_and_stay_even() {

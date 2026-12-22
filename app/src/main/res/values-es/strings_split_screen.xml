@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="split_screen">Pantalla dividida</string>
-    <string name="split_screen_row">Dos PC en una pantalla</string>
     <string name="split_screen_summary">Dos juegos de dos PC en una pantalla. Cada lado transmite la mitad de la resolución elegida aquí y una parte de la tasa de bits.</string>
     <string name="split_screen_add_help">Juega a un juego de un segundo PC junto a este: esta transmisión conserva su mitad.</string>
     <string name="split_screen_needs_two">La pantalla dividida necesita dos PC vinculados. Vincula otro PC primero.</string>
@@ -17,7 +16,6 @@
     <string name="split_screen_layout_help">Lado a lado divide la pantalla por la mitad en vertical; arriba y abajo la divide en horizontal.</string>
     <string name="split_screen_resolution_own">La de la pantalla (%1$d×%2$d)</string>
     <string name="split_screen_resolution_help">La de toda la pantalla: cada lado transmite la mitad.</string>
-    <string name="split_screen_bitrate_help">La de toda la pantalla, compartida por ambos lados. Automática da la que usaría al empezar una transmisión de toda la pantalla.</string>
     <string name="split_screen_share">Reparto de la tasa de bits</string>
     <string name="split_screen_pick_pc">Elige un PC</string>
     <string name="split_screen_pick_game">Elige un juego</string>

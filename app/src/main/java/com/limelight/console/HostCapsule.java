@@ -102,16 +102,17 @@ final class HostCapsule {
         for (HomeModel.HostCard card : model.hosts) {
             rows.add(HostSheet.rowOf(activity, card, screen.host(card.uuid), runningGameOf(model, card.uuid), card == current));
         }
-        sheet.show(rows, this::showOptions, R.drawable.ic_split_screen, activity.getString(R.string.split_screen),
-                activity.getString(R.string.split_screen_row), splitScreen());
+        sheet.show(rows, this::showOptions);
     }
 
-    /** Opens split screen's setup, or null while fewer than two PCs are paired or the PCs are not known yet. */
-    private Runnable splitScreen() {
-        ComputerManagerService.ComputerManagerBinder binder = screen.binder();
-        List<ComputerDetails> all = screen.allHosts();
-        if (binder == null || com.limelight.SplitScreenSetup.paired(all).size() < 2) return null;
-        return () -> com.limelight.SplitScreenSetup.show(activity, all, binder.getUniqueId());
+    /** The split screen button beside the capsule: there once two PCs are paired, on a device that can show two streams. */
+    void showSplitScreen(View button) {
+        boolean offered = com.limelight.SplitScreenSetup.offered(activity, screen.allHosts());
+        button.setVisibility(offered ? View.VISIBLE : View.GONE);
+        button.setOnClickListener(v -> {
+            ComputerManagerService.ComputerManagerBinder binder = screen.binder();
+            if (binder != null) com.limelight.SplitScreenSetup.show(activity, screen.allHosts(), binder.getUniqueId());
+        });
     }
 
     /** Opens the existing options sheet for {@code uuid} without starting or resuming any game. */

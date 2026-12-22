@@ -13,6 +13,11 @@
 //! The sides start one after the other through the launcher's start, the one up first waiting
 //! meanwhile; a side that reconnects does the same. When a side ends for good, the other
 //! reconnects at the whole screen's size and bitrate and plays alone.
+//!
+//! One Control Center serves both sides: it shows `App::streaming`'s side, and its switch changes
+//! which side that is without closing it. The side that opened it drives it throughout
+//! ([`SplitScreen::panel`]): its controllers, and the keyboard and mouse, stay on the Control
+//! Center after a switch, while the side shown plays on with its own controllers.
 
 use super::*;
 use nightjar_policy::split_screen::{self as policy, Assignments, Input, Side};
@@ -42,6 +47,9 @@ pub(crate) struct SplitScreen {
     pub selector: bool,
     /// Both sides have played: a side that reconnects does not open the selector again.
     introduced: bool,
+    /// The side whose controllers drive the open Control Center, whichever side it shows. None
+    /// while it is closed.
+    panel: Option<Side>,
     /// Each controller's last stick direction on the selector (-1, 0, 1), so a held stick moves
     /// it once.
     stick: std::collections::HashMap<u32, i32>,
@@ -82,6 +90,11 @@ impl SplitScreen {
         Some((other, &mut self.other_pads))
     }
 
+    /// The other side's controllers, while they drive the Control Center that shows this side.
+    fn driving_pads(&self) -> Option<&Gamepads> {
+        (self.both_play() && self.panel == Some(self.current.other())).then_some(&self.other_pads)
+    }
+
     /// Whether the other side's controllers hold this one.
     fn other_has_pad(&self, id: SDL_JoystickID) -> bool {
         self.other_pads.pads.iter().any(|p| p.id == id)
@@ -91,6 +104,12 @@ impl SplitScreen {
     pub(crate) fn rects(&self, output: (i32, i32)) -> [policy::Rect; 2] {
         policy::side_rects(output, self.setup.layout)
     }
+}
+
+/// The controllers that drive the Control Center: the presenting side's (`pads`), or the other
+/// side's where that side opened it.
+pub(crate) fn menu_pads<'a>(split: Option<&'a SplitScreen>, pads: &'a Gamepads) -> &'a Gamepads {
+    split.and_then(SplitScreen::driving_pads).unwrap_or(pads)
 }
 
 /// A gamepad event's controller, for the events that name one.
@@ -197,7 +216,8 @@ impl App {
         {
             self.hosts.load_apps(host);
         }
-        self.overlay.split_add = Some(view);
+        // Nothing to add without another paired PC: the Control Center has no page for it then.
+        self.overlay.split_add = (!view.hosts.is_empty()).then_some(view);
         if let Some(ui::split_screen::CardAction::Add { host, app, layout }) =
             self.overlay.split_action.take()
             && let Err(why) = self.start_split_beside(host, app, layout)
@@ -280,6 +300,7 @@ impl App {
             starting: None,
             selector: false,
             introduced: false,
+            panel: None,
             stick: Default::default(),
         });
         self.start_split_side(Side::Second);
@@ -330,6 +351,7 @@ impl App {
             starting: Some(Side::First),
             selector: false,
             introduced: false,
+            panel: None,
             stick: Default::default(),
         });
         self.start_split_side(Side::First);
@@ -686,6 +708,8 @@ impl App {
         };
         other.set_focused(focused);
         other.drain_notices(other_pads, away, false);
+        let sc26_events = other_pads.take_sc26_events();
+        let sc26_pointer = other_pads.take_sc26_pointer_events();
         other.pump();
         other.tick_controller_mouse(other_pads);
         // As `stream_frame` does for its own: a held button or stick keeps them in use.
@@ -706,15 +730,9 @@ impl App {
             other.toast = None;
             other.needs_redraw = true;
         }
-        // The other side's controller asked for the Control Center: it opens on that side's page.
+        // The other side's controller asked for the Control Center.
         if other.menu_visible {
-            other.toggle_menu(window, other_pads);
-            self.split_swap();
-            if let Some((current, _)) = self.streaming.as_mut()
-                && !current.menu_visible
-            {
-                current.toggle_menu(window, &mut self.pads);
-            }
+            self.split_open_panel_for_other();
             return;
         }
         if other.exit.is_some() {
@@ -724,6 +742,20 @@ impl App {
                 self.finish_stream_exit(exit);
             }
             return;
+        }
+        self.split_sync_panel();
+        // A Steam Controller on the side that drives the Control Center moves in it.
+        if self
+            .split
+            .as_ref()
+            .and_then(SplitScreen::driving_pads)
+            .is_some()
+        {
+            let local = focused && !away;
+            if !sc26_events.is_empty() {
+                self.dispatch_sc26_stream_events(&sc26_events, local);
+            }
+            self.handle_sc26_stream_pointer(&sc26_pointer, local, away);
         }
         // The keyboard and mouse play on the side that presents, unless its Control Center or
         // the selector is up.
@@ -743,6 +775,154 @@ impl App {
             self.set_split_selector(false);
             self.split_follow_keyboard();
         }
+    }
+
+    /// Who the open Control Center takes its input from, kept with what is open: the side that
+    /// opened it drives it, and while it shows the other side, that side plays on with its own
+    /// controllers and nothing of the driving side's reaches its PC.
+    fn split_sync_panel(&mut self) {
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        let Some((current, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        split.panel = policy::panel_driver(split.panel, split.current, current.menu_visible);
+        let away = split.both_play() && split.panel == Some(split.current.other());
+        current.set_split_pads_play(away);
+        let held = split.selector || away;
+        if let Some(other) = split.other_mut() {
+            other.set_split_pads_play(false);
+            other.set_split_input_held(held);
+        }
+        self.overlay.split_driver = split.driving_pads().map(overlay::MenuHands::of);
+    }
+
+    /// The other side's controller asked for the Control Center while this side presents: the one
+    /// Control Center shows that side, driven by it. Open already on this side, it moves there; it
+    /// never opens on both, which would swap the sides every frame.
+    fn split_open_panel_for_other(&mut self) {
+        let window = self.window;
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        let asking = split.current.other();
+        let SplitScreen {
+            other, other_pads, ..
+        } = split;
+        let Some((other, _)) = other.as_mut() else {
+            return;
+        };
+        other.toggle_menu(window, other_pads);
+        let open = self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible);
+        if open {
+            if self.split_show_side(asking)
+                && let Some(split) = self.split.as_mut()
+            {
+                split.panel = Some(asking);
+            }
+        } else {
+            self.split_swap();
+            if let Some((current, _)) = self.streaming.as_mut() {
+                current.toggle_menu(window, &mut self.pads);
+            }
+            self.split_follow_host();
+        }
+        self.split_sync_panel();
+    }
+
+    /// Shows a side in the open Control Center, which stays open and keeps its tab: the sides swap
+    /// under it. Returns whether it shows that side; a page waiting for its PC keeps it.
+    fn split_show_side(&mut self, side: Side) -> bool {
+        let window = self.window;
+        let Some(split) = self.split.as_mut().filter(|s| s.both_play()) else {
+            return false;
+        };
+        if split.current == side {
+            return true;
+        }
+        let (Some((current, _)), Some(other)) = (self.streaming.as_mut(), split.other_mut()) else {
+            return false;
+        };
+        // A slider let go of just now is still this side's.
+        current.settle_bitrate_slider(
+            nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&self.gui.ctx),
+        );
+        if !current.hand_menu_to(other, window) {
+            return false;
+        }
+        // The pages open on this side are its own; the Control Center itself carries on.
+        self.overlay.sync_to_stream(current);
+        self.split_swap();
+        self.split_follow_host();
+        self.overlay.split_card = self.split_card_view();
+        self.split_sync_panel();
+        true
+    }
+
+    /// What the Control Center keeps about the PC it shows starts over for the side shown now.
+    fn split_follow_host(&mut self) {
+        self.overlay.privacy_curtain.reset();
+        self.overlay.monitor_switch.reset();
+        let Some((s, _)) = self.streaming.as_ref() else {
+            return;
+        };
+        let disconnect_quits = self.disconnect_quits(s);
+        let update = self.host_update_offer(s);
+        self.overlay.disconnect_quits = disconnect_quits;
+        self.overlay.host_update_version = update;
+    }
+
+    /// While the Control Center shows one side and the other drives it: the driving side's
+    /// controllers go to the Control Center, and the shown side's to its game. Returns whether
+    /// the event was one of those.
+    pub(crate) fn split_panel_event(&mut self, event: &SDL_Event) -> bool {
+        let Some(split) = self.split.as_ref() else {
+            return false;
+        };
+        if split.driving_pads().is_none()
+            || !self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible)
+        {
+            return false;
+        }
+        let Some(pad) = pad_of(event) else {
+            return false;
+        };
+        // SAFETY: reading the event type.
+        let kind = SDL_EventType(unsafe { event.r#type });
+        let drives = split.other_has_pad(pad);
+        if kind == SDL_EVENT_GAMEPAD_ADDED {
+            return false;
+        }
+        if kind == SDL_EVENT_GAMEPAD_REMOVED {
+            // Nothing it held keeps moving the selection; its side lets it go as ever.
+            if drives {
+                self.stick_nav.remove_pad(pad.0);
+                self.trigger_nav.remove_pad(pad.0);
+                self.nav_repeat.remove_pad(pad.0);
+                self.overlay.menu_gate = Default::default();
+            }
+            return false;
+        }
+        if drives {
+            if self.stream_controllers_allowed() {
+                self.note_gamepad_activity(event);
+            }
+            self.dispatch_stream_menu(event, kind, None, false);
+            return true;
+        }
+        if !self.pads.pads.iter().any(|p| p.id == pad) {
+            return false;
+        }
+        let (window, renderer) = (self.window, self.renderer);
+        if let Some((s, _)) = self.streaming.as_mut() {
+            s.handle(event, window, renderer, &mut self.pads);
+            // Its own menu button closes the Control Center over its game.
+            if !s.menu_visible {
+                self.overlay.sync_to_stream(s);
+            }
+        }
+        true
     }
 
     /// The input filter's split: the side that presents takes the keyboard and mouse, and each
@@ -791,6 +971,7 @@ impl App {
         let Some(current) = self.streaming.replace(other) else {
             return;
         };
+        let captured = current.0.is_captured();
         split.other = Some(current);
         std::mem::swap(&mut self.pads, &mut split.other_pads);
         split.current = split.current.other();
@@ -800,7 +981,11 @@ impl App {
             s.set_capture(window, false);
             s.needs_redraw = true;
         }
+        // The keyboard and mouse stay in the game where they were in one.
         if let Some((s, _)) = self.streaming.as_mut() {
+            if captured {
+                s.set_capture(window, true);
+            }
             s.needs_redraw = true;
         }
         self.split_sync_filter();
@@ -1040,10 +1225,9 @@ impl App {
         let split = self.split.as_ref().filter(|s| s.both_play())?;
         let (current, _) = self.streaming.as_ref()?;
         let other = split.other()?;
-        let name_of = |s: &Streaming| trf("{} on {}", &[&s.facts.app_name, &s.facts.host_name]);
         let mut sides = [String::new(), String::new()];
-        sides[split.current.index()] = name_of(current);
-        sides[split.current.other().index()] = name_of(other);
+        sides[split.current.index()].clone_from(&current.facts.app_name);
+        sides[split.current.other().index()].clone_from(&other.facts.app_name);
         Some(ui::split_screen::CardView {
             layout: split.setup.layout,
             current: split.current,
@@ -1058,22 +1242,7 @@ impl App {
         let window = self.window;
         match action {
             CardAction::ShowSide(side) => {
-                let current = self.split.as_ref().map(|s| s.current);
-                if current == Some(side) {
-                    return;
-                }
-                // The Control Center moves to that side: closed on this one, open on the other.
-                if let Some((s, _)) = self.streaming.as_mut()
-                    && s.menu_visible
-                {
-                    s.toggle_menu(window, &mut self.pads);
-                }
-                self.split_swap();
-                if let Some((s, _)) = self.streaming.as_mut()
-                    && !s.menu_visible
-                {
-                    s.toggle_menu(window, &mut self.pads);
-                }
+                self.split_show_side(side);
             }
             CardAction::Selector => {
                 if let Some((s, _)) = self.streaming.as_mut()
@@ -1297,6 +1466,9 @@ impl App {
         let Some((survivor, _)) = self.streaming.as_mut() else {
             return;
         };
+        // No panel holds its input, or lets it past one, any more.
+        survivor.set_split_input_held(false);
+        survivor.set_split_pads_play(false);
         let mut others = others;
         for id in others.pads.iter().map(|p| p.id).collect::<Vec<_>>() {
             others.removed(id);
@@ -1350,9 +1522,6 @@ impl App {
     }
 }
 
-/// Where both sides draw, before the side that presents does: its own half, and the other's half
-/// in the same frame. Returns the other side's stream, for it to draw into that frame, and its
-/// controllers, which its input filter holds while the frame is presented.
 /// The exit a stream ends with while its side may be taking the whole screen: a leave then is
 /// the input that ended the other side, and the side left reconnects across the screen instead.
 fn takeover_exit(exit: Exit, taking_over: bool) -> Exit {
@@ -1366,6 +1535,9 @@ fn takeover_exit(exit: Exit, taking_over: bool) -> Exit {
 /// How long after a side took the whole screen the input that ended the other side is ignored.
 const SPLIT_TAKEOVER_SETTLE: Duration = Duration::from_millis(1500);
 
+/// Where both sides draw, before the side that presents does: its own half, and the other's half
+/// in the same frame. Returns the other side's stream, for it to draw into that frame, and its
+/// controllers, which its input filter holds while the frame is presented.
 pub(crate) fn split_views<'a>(
     split: Option<&'a mut SplitScreen>,
     presenting: &mut Streaming,

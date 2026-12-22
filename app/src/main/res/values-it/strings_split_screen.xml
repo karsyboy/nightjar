@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="split_screen">Schermo diviso</string>
-    <string name="split_screen_row">Due PC su uno schermo</string>
     <string name="split_screen_summary">Due giochi da due PC su uno schermo. Ogni lato trasmette metà della risoluzione scelta qui e una quota del bitrate.</string>
     <string name="split_screen_add_help">Gioca al gioco di un secondo PC accanto a questo: questo streaming mantiene la sua metà.</string>
     <string name="split_screen_needs_two">Lo schermo diviso richiede due PC associati. Associa prima un altro PC.</string>
@@ -17,7 +16,6 @@
     <string name="split_screen_layout_help">Affiancati divide lo schermo a metà in verticale; sopra e sotto lo divide in orizzontale.</string>
     <string name="split_screen_resolution_own">Quella dello schermo (%1$d×%2$d)</string>
     <string name="split_screen_resolution_help">Quella dell’intero schermo: ogni lato ne trasmette metà.</string>
-    <string name="split_screen_bitrate_help">Quello dell’intero schermo, condiviso dai due lati. Automatico usa quello con cui partirebbe uno streaming dell’intero schermo.</string>
     <string name="split_screen_share">Ripartizione del bitrate</string>
     <string name="split_screen_pick_pc">Scegli un PC</string>
     <string name="split_screen_pick_game">Scegli un gioco</string>

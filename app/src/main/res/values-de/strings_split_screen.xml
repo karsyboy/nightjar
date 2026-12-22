@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="split_screen">Geteilter Bildschirm</string>
-    <string name="split_screen_row">Zwei PCs auf einem Bildschirm</string>
     <string name="split_screen_summary">Zwei Spiele von zwei PCs auf einem Bildschirm. Jede Seite streamt die Hälfte der hier gewählten Auflösung und einen Anteil der Bitrate.</string>
     <string name="split_screen_add_help">Das Spiel eines zweiten PCs neben diesem spielen: Dieser Stream behält seine Hälfte.</string>
     <string name="split_screen_needs_two">Der geteilte Bildschirm braucht zwei gekoppelte PCs. Koppeln Sie zuerst einen weiteren PC.</string>
@@ -17,7 +16,6 @@
     <string name="split_screen_layout_help">Nebeneinander teilt den Bildschirm in der Mitte senkrecht, übereinander teilt ihn waagerecht.</string>
     <string name="split_screen_resolution_own">Eigene des Bildschirms (%1$d×%2$d)</string>
     <string name="split_screen_resolution_help">Die des ganzen Bildschirms: Jede Seite streamt die Hälfte davon.</string>
-    <string name="split_screen_bitrate_help">Die des ganzen Bildschirms, geteilt von beiden Seiten. Automatisch nimmt, womit ein Stream des ganzen Bildschirms beginnen würde.</string>
     <string name="split_screen_share">Bitrate-Aufteilung</string>
     <string name="split_screen_pick_pc">PC wählen</string>
     <string name="split_screen_pick_game">Spiel wählen</string>
