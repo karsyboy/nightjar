@@ -62,6 +62,30 @@ fn a_portable_copy_has_no_asset_and_nothing_to_run() {
     );
 }
 
+/// Sideloaded copies get no update by themselves: they look for one and link to its page.
+#[test]
+fn an_iphone_ipad_or_apple_tv_says_when_there_is_a_new_version() {
+    let exe = Path::new("/var/containers/Bundle/Application/x/Nightjar.app/Nightjar");
+    for os in ["ios", "tvos"] {
+        let copy = detect_for_os(os, exe, None, None, None);
+        assert!(copy.checks(), "{os}");
+        assert_eq!(copy, CopyKind::Sideloaded(os));
+        // The name release-apple.yml gives the package.
+        assert_eq!(
+            copy.asset_name("8.0.3"),
+            Some(format!("nightjar-{os}-8.0.3-arm64.ipa"))
+        );
+        assert!(
+            Steps::for_copy(
+                &copy,
+                Arc::new(crate::update_net::Native::new("test".into()))
+            )
+            .is_none(),
+            "{os}: nothing is replaced in place"
+        );
+    }
+}
+
 #[test]
 fn a_mac_copy_always_checks_and_is_never_managed() {
     // No bundle is there, so none can be replaced: the link, on every platform this test runs on.
@@ -111,7 +135,7 @@ fn an_appimage_is_its_runtimes_word_and_where_this_program_runs() {
     assert_eq!(
         appimage_copy(None, None, &exe),
         CopyKind::Managed,
-        "a deb, an rpm or a Flatpak"
+        "an archive, a build or a package (package.rs)"
     );
     assert_eq!(
         appimage_copy(Some(&image), None, &exe),
@@ -315,6 +339,10 @@ fn the_setup_keeps_what_the_update_relies_on() {
         "old libraries go only after success"
     );
     assert!(iss.contains("if CurStep = ssInstall then begin\n    WasUpgrade := IsUpgradeOfThisFolder();\n    if WasUpgrade then\n      BackUpDlls();"), "the libraries [Files] replaces are kept first");
+    assert!(
+        iss.contains(r#"Subkey: "Software\Nightjar"; ValueType: string; ValueName: "InstalledBy"; ValueData: "{param:INSTALLEDBY}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: HasInstalledBy"#),
+        "a package manager's name is kept by later updates and goes with the uninstall"
+    );
     let closing = iss.split("procedure DeinitializeSetup").nth(1).unwrap();
     assert!(
         closing.find("RestoreDlls()").unwrap() < closing.find("nightjar.exe").unwrap(),
@@ -392,14 +420,14 @@ fn shell(script: &str) -> (PathBuf, Vec<String>) {
     (program.into(), vec![flag.to_owned(), script.to_owned()])
 }
 
-/// A program that keeps running for about a second, then leaves the file `marker` behind as it
+/// A program that keeps running for about three seconds, then leaves the file `marker` behind as it
 /// ends. The name has no path and no spaces: it lands in the test process's own working
 /// directory, which keeps the shell line free of any quoting.
 fn slow_shell(marker: &str) -> (PathBuf, Vec<String>) {
     let script = if cfg!(windows) {
-        format!("ping -n 2 127.0.0.1 >nul & echo done>{marker}")
+        format!("ping -n 4 127.0.0.1 >nul & echo done>{marker}")
     } else {
-        format!("sleep 1; touch {marker}")
+        format!("sleep 3; touch {marker}")
     };
     shell(&script)
 }
@@ -444,12 +472,12 @@ fn a_program_that_keeps_running_is_left_running() {
     let marker = Path::new("nj-self-update-left-running.finished");
     let _ = std::fs::remove_file(marker);
     let (program, arguments) = slow_shell("nj-self-update-left-running.finished");
-    let started = Instant::now();
     assert_eq!(
         start_watched(&program, &arguments, Duration::from_millis(200), || false),
         Ok(())
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // Not by the clock: on a busy PC the start alone can take longer than the watch.
+    assert!(!marker.exists(), "left while it still runs");
     wait_for_marker(marker);
     let _ = std::fs::remove_file(marker);
 }
@@ -468,15 +496,11 @@ fn a_setup_is_watched_until_it_holds_its_mutex() {
     let marker = Path::new("nj-self-update-setup-settled.finished");
     let _ = std::fs::remove_file(marker);
     let (program, arguments) = slow_shell("nj-self-update-setup-settled.finished");
-    let started = Instant::now();
     assert_eq!(
         start_watched(&program, &arguments, SETUP_STARTING, || true),
         Ok(())
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "it holds the mutex: it runs"
-    );
+    assert!(!marker.exists(), "it holds the mutex: it is left running");
     wait_for_marker(marker);
     let _ = std::fs::remove_file(marker);
 }

@@ -4,10 +4,17 @@
 use super::*;
 
 mod flip;
+mod lens;
+mod monitor;
 mod pacing;
 mod pump;
 mod unseen;
 
+pub(super) use lens::Lens;
+pub use lens::LensSupport;
+use lens::Way;
+pub(super) use monitor::MonitorOutput;
+pub use monitor::display_of_monitor;
 #[cfg(test)]
 use pump::{ModeApply, ai_in_effect, mode_to_apply, setup_size};
 pub(super) use pump::{StreamSizes, Unshown, frame_shares};
@@ -30,7 +37,7 @@ const PYROWAVE_UNSHOWN: &str = en(
 /// automatic quality stops only where it was on for the stream.
 fn unconfirmed_mode_toast(quality_on: bool) -> &'static str {
     if quality_on {
-        tr("The PC did not confirm the requested size. Automatic quality stopped.")
+        tr("The PC did not confirm the requested size. Adaptive quality stopped.")
     } else {
         tr("The PC did not apply the new size or frame rate.")
     }
@@ -89,16 +96,18 @@ impl Streaming {
             Self::distrust_scan_line(&mut self.vrr, probe);
         }
         #[cfg(target_os = "linux")]
-        let kms_verdict = self
+        let told_verdict = self
             .kms
             .as_ref()
             .and_then(kms_scanout::Scanout::vrr_engaged)
             .map(|kms_vrr| {
-                present::kms_vrr_verdict(self.vrr.probe_tears(self.pacer.mode), kms_vrr)
+                present::told_vrr_verdict(self.vrr.probe_tears(self.pacer.mode), kms_vrr)
             });
-        #[cfg(not(target_os = "linux"))]
-        let kms_verdict: Option<scanline::Verdict> = None;
-        let verdict = kms_verdict
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        let told_verdict = self.follows_verdict();
+        #[cfg(windows)]
+        let told_verdict: Option<scanline::Verdict> = None;
+        let verdict = told_verdict
             .as_ref()
             .or_else(|| probe.map(race_probe::RaceProbe::verdict));
         let interval = self.vrr.step(&mut self.pacer.mode, verdict, now);
@@ -159,7 +168,7 @@ impl Streaming {
         #[cfg(not(target_os = "linux"))]
         let _ = (display_vrr, refresh_output);
         if self.pacer.mode != before {
-            let line = kms_verdict.map_or_else(
+            let line = told_verdict.map_or_else(
                 || {
                     self.race_probe
                         .as_ref()
@@ -206,240 +215,6 @@ impl Streaming {
         }
     }
 
-    /// Draws the texture and the overlay and presents. `fresh` is a whole newly decoded picture
-    /// (for MetalFX reuse); `probe` reads the beam around the present; `due_us` is when the
-    /// picture was due, for the wait's budget against the next one.
-    fn render_flip(
-        &mut self,
-        renderer: *mut SDL_Renderer,
-        draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer),
-        probe: bool,
-        fresh: bool,
-        due_us: Option<u64>,
-    ) -> Flipped {
-        // SAFETY: drawing on a live renderer.
-        unsafe { self.draw_picture(renderer, fresh, true) };
-        draw_overlay(self, renderer);
-        // The display probe reads the scan line around the present (nothing without a VRR check or
-        // VRR sync on the scan).
-        if let (Some(topic), true, true) =
-            (display_probe(&self.vrr), probe, self.race_probe.is_none())
-        {
-            self.race_probe = Some(race_probe::RaceProbe::begin(
-                renderer,
-                self.vrr.probe_tears(self.pacer.mode),
-                f64::from(self.facts.fps),
-                topic,
-            ));
-        }
-        // Keys, clicks and controllers leave from their own threads while V-Sync holds the present,
-        // and while a VRR present waits for the picture's drawing and the scan under way: nearly
-        // every present of a stream at the display's top rate does, for most of a scan. So does a
-        // VRR present with sync interval 1 once Tear-free VRR turned to it, or when the wait would
-        // cost the next picture its turn (`scan_sync::ScanWait::Latch`), in the swap chain.
-        let mode_tears = self.pacer.mode != PacingMode::Vsync;
-        let holds = !mode_tears
-            || self.vrr.distrusted
-            || (cfg!(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "tvos"
-            )) && self.pacer.mode == PacingMode::HostTimes)
-            || self.vrr.sync == present::VrrSync::Present1
-            || (probe
-                && matches!(
-                    self.vrr.sync,
-                    present::VrrSync::Blank | present::VrrSync::Scan
-                ))
-            || (probe
-                && self.pacer.mode == PacingMode::HostTimes
-                && self.keeper_on
-                && self.keeper_repeats);
-        if holds {
-            // SAFETY: a live renderer.
-            self.direct_motion.presenting(Some(
-                self.direct_rules(unsafe { SDL_GetRenderWindow(renderer) }),
-            ));
-        }
-        let latch = if probe {
-            self.wait_out_scan(renderer, due_us)
-        } else {
-            false
-        };
-        let beam_before = self
-            .race_probe
-            .as_ref()
-            .filter(|_| probe)
-            .and_then(race_probe::RaceProbe::before);
-        let skips = probe
-            && self.skip_over_waiting
-            && !self.skipped.must_wait()
-            && self.vrr.sync != present::VrrSync::Blank
-            && self
-                .pacer
-                .skips_instead_of_waiting(self.plan.display.refresh_hz);
-        #[cfg(target_os = "linux")]
-        if probe {
-            // SAFETY: a live renderer.
-            self.glass
-                .request(unsafe { SDL_GetRenderWindow(renderer) }, session::now_us());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.window_target.before_present(
-                renderer as usize,
-                crate::sdl::window_target_frames(renderer),
-            );
-            // The host's mastering metadata for an HDR10 swapchain, again when it or the peak changes.
-            // Once HDR stops, the swapchain gets unknown metadata instead of keeping the last stream's.
-            let stream = self.texture.hdr_metadata().map(|m| {
-                crate::sdl::swapchain_hdr_metadata(&m, crate::sdl::output_peak_nits(renderer))
-            });
-            if let Some(metadata) = swapchain_metadata_change(stream, self.swapchain_hdr_metadata) {
-                if crate::sdl::output_decision() == Some(Ok(crate::handheld::Output::Pq)) {
-                    match metadata {
-                        Some(m) => eprintln!(
-                            "nightjar: HDR10 swapchain metadata: mastering {:.4}-{:.0} nits, MaxCLL {:.0}, MaxFALL {:.0}",
-                            m.min_luminance,
-                            m.max_luminance,
-                            m.max_content_light_level,
-                            m.max_frame_average_light_level
-                        ),
-                        None => eprintln!(
-                            "nightjar: HDR10 swapchain metadata: unknown (none passed on)"
-                        ),
-                    }
-                }
-                // SAFETY: a live renderer.
-                crate::sdl::set_swapchain_hdr_metadata(
-                    unsafe { SDL_GetRenderWindow(renderer) },
-                    metadata,
-                );
-                self.swapchain_hdr_metadata = Some(metadata);
-            }
-        }
-        if self.check_render_device_lost() {
-            if holds {
-                self.direct_motion.presenting(None);
-            }
-            let now = session::now_us();
-            return Flipped {
-                issued_us: now,
-                returned_us: now,
-                scan: None,
-                refused: false,
-                present_failed: false,
-                device_lost: true,
-            };
-        }
-        // With Frame Warp the hold came before its shift (`present`).
-        if probe && self.frame_warp.is_none() {
-            self.hold_for_turn(renderer);
-        }
-        let issued_us = session::now_us();
-        let blank = self.blank_present(renderer, probe);
-        // SAFETY: a live renderer.
-        let mut latched = false;
-        let (refused, present_failed) = unsafe {
-            let done = if skips {
-                present::present_without_waiting(
-                    renderer,
-                    self.skipped.hold(),
-                    self.plan.display.refresh_hz,
-                )
-            } else if let Some(limit) = self
-                .reading_wait
-                .limit(self.plan.display.refresh_hz)
-                .filter(|_| {
-                    blank.is_none()
-                        && !latch
-                        && direct_motion::reads_input()
-                        && present::presents_at_vsync(renderer)
-                })
-            {
-                // Windows gives this thread keys and clicks the filter would send: it waits for its
-                // turn itself, reading them, where DXGI's own wait would keep them.
-                let done =
-                    present::present_without_waiting(renderer, limit, self.plan.display.refresh_hz);
-                self.reading_wait.done(done)
-            } else {
-                present::NoWait::Failed
-            };
-            if skips {
-                self.no_wait_present = !matches!(done, present::NoWait::Failed);
-            }
-            let failed = if let Some(ok) = blank {
-                !ok
-            } else {
-                match done {
-                    present::NoWait::Shown | present::NoWait::Refused => false,
-                    present::NoWait::PresentFailed => true,
-                    present::NoWait::Failed => {
-                        // Sync interval 1 shows the picture whole at the next refresh when the wait for
-                        // the scan would have cost the next picture its turn (`scan_sync::scan_wait`).
-                        latched = latch && present::present_adaptive(renderer, true);
-                        !latched && !SDL_RenderPresent(renderer)
-                    }
-                }
-            };
-            (done == present::NoWait::Refused, failed)
-        };
-        let device_lost =
-            crate::render_device::after_present_lost(present_failed, &self.plan.device);
-        if device_lost {
-            self.note_render_device_lost(crate::render_device::lost_reason().into());
-        } else if !refused && !present_failed {
-            self.texture.mark_d3d11_flushed();
-            #[cfg(target_os = "linux")]
-            if !skips || !self.no_wait_present {
-                phase::note_external_present();
-            }
-        }
-        #[cfg(windows)]
-        if present_failed {
-            self.texture.release_back_buffers();
-            self.last_output_size = (0, 0);
-        }
-        self.flip_guard.last_flip_us = Some(issued_us);
-        self.flip_guard.last_flip_latched = latched;
-        if latched {
-            self.scan_tally.latched += 1;
-        }
-        let returned_us = session::now_us();
-        if let Some(warp) = self.frame_warp.as_mut() {
-            warp.presented(returned_us);
-        }
-        #[cfg(target_os = "linux")]
-        if !device_lost {
-            self.window_target
-                .after_present(crate::sdl::window_target_frames(renderer));
-            self.video_only_presented(renderer);
-        }
-        if holds {
-            self.direct_motion.presenting(None);
-        }
-        let (fps, probe_tears) = (
-            f64::from(self.facts.fps),
-            self.vrr.probe_tears(self.pacer.mode),
-        );
-        let scan = self
-            .race_probe
-            .as_mut()
-            .filter(|_| probe && !refused && !device_lost)
-            .map(|probe| {
-                probe.after_present(renderer, beam_before, probe_tears, fps);
-                probe.report(beam_before)
-            });
-        Flipped {
-            issued_us,
-            returned_us,
-            scan,
-            refused,
-            present_failed,
-            device_lost,
-        }
-    }
-
     /// Draws the picture, and the cursor the app draws over it, into the window's target: over the
     /// whole window, or into this stream's half of it in split screen ([`split::SplitView`]).
     /// `clears` clears the window first; the second side of a split screen draws after the first
@@ -462,7 +237,7 @@ impl Streaming {
             let (mut w, mut h) = (0, 0);
             SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h);
             let window = SDL_GetRenderWindow(renderer);
-            let density = if window.is_null() {
+            let density = if window.is_null() || self.mobile.on_monitor {
                 1.0
             } else {
                 SDL_GetWindowPixelDensity(window).clamp(1.0, 4.0)
@@ -540,7 +315,8 @@ impl Streaming {
             #[cfg(not(any(windows, target_os = "linux")))]
             let skip_clear = false;
             // The plane pass draws only a picture the display places one texel to one pixel.
-            let unscaled_draw = unscaled && present::draws_one_to_one(&dst, input);
+            let unscaled_draw =
+                unscaled && !self.lens_reads_texture() && present::draws_one_to_one(&dst, input);
             #[cfg(target_os = "linux")]
             if clears {
                 self.clear_window(
@@ -572,6 +348,7 @@ impl Streaming {
             }
             if !self.texture.texture.is_null() {
                 let mut texture = self.texture.texture;
+                let mut way = Way::Sdl;
                 if ai {
                     self.upscaler = None;
                     if let Some(enhanced) = self.enhanced(renderer, output) {
@@ -734,7 +511,7 @@ impl Streaming {
                     self.upscaler = None;
                 }
                 let lut_active = self.lut.is_active();
-                if self.settings.flip_screen && cfg!(target_os = "ios") {
+                if self.flips_picture() && cfg!(target_os = "ios") {
                     if texture == self.texture.texture {
                         texture = self.texture.sdl_texture(renderer);
                     }
@@ -768,7 +545,9 @@ impl Streaming {
                     if let Some(toast) = self.lut.take_draw_failure_toast() {
                         self.add_toast(toast);
                     }
-                    if !lut_drawn {
+                    if lut_drawn {
+                        way = Way::Lut;
+                    } else {
                         let src_ptr = source.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
                         SDL_RenderTextureRotated(
                             renderer,
@@ -856,7 +635,11 @@ impl Streaming {
                     if let Some(toast) = self.lut.take_draw_failure_toast() {
                         self.add_toast(toast);
                     }
-                    if !lut_drawn && !self.draw_direct_fallback(renderer, &dst, texture) {
+                    if lut_drawn {
+                        way = Way::Lut;
+                    } else if self.draw_direct_fallback(renderer, &dst, texture) {
+                        way = Way::Direct;
+                    } else {
                         if texture == self.texture.texture {
                             texture = self.texture.sdl_texture(renderer);
                         }
@@ -870,7 +653,9 @@ impl Streaming {
                             &mut self.texture.warp_mesh,
                         );
                     }
-                } else if !self.draw_direct(renderer, &dst, texture) {
+                } else if self.draw_direct(renderer, &dst, texture) {
+                    way = Way::Direct;
+                } else {
                     if texture == self.texture.texture {
                         texture = self.texture.sdl_texture(renderer);
                     }
@@ -885,6 +670,7 @@ impl Streaming {
                         &mut self.texture.warp_mesh,
                     );
                 }
+                self.draw_lens(renderer, &dst, (w, h), texture, way, fresh);
             } else if !self.texture.draw(renderer, &dst) {
                 eprintln!("nightjar: packed full-chroma presentation failed");
                 self.exit = Some(Exit::Ended(Some(tr(PACKED_UNSHOWN).to_owned())));
@@ -896,6 +682,250 @@ impl Streaming {
             };
             self.cursor
                 .draw_overlay(renderer, &dst, input, cursor_state);
+        }
+    }
+
+    /// Draws the texture and the overlay and presents. `fresh` is a whole newly decoded picture
+    /// (for MetalFX reuse); `probe` reads the beam around the present; `due_us` is when the
+    /// picture was due, for the wait's budget against the next one.
+    fn render_flip(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer),
+        probe: bool,
+        fresh: bool,
+        due_us: Option<u64>,
+    ) -> Flipped {
+        if let Some(flipped) = self.monitor_flip(renderer, draw_overlay, probe, fresh) {
+            return flipped;
+        }
+        // SAFETY: drawing on a live renderer.
+        unsafe { self.draw_picture(renderer, fresh, true) };
+        draw_overlay(self, renderer);
+        // The display probe reads the scan line around the present (nothing without a VRR check or
+        // VRR sync on the scan).
+        if let (Some(topic), true, true) =
+            (display_probe(&self.vrr), probe, self.race_probe.is_none())
+        {
+            self.race_probe = Some(race_probe::RaceProbe::begin(
+                renderer,
+                self.vrr.probe_tears(self.pacer.mode),
+                f64::from(self.facts.fps),
+                topic,
+            ));
+        }
+        // Keys, clicks and controllers leave from their own threads while V-Sync holds the present,
+        // and while a VRR present waits for the picture's drawing and the scan under way: nearly
+        // every present of a stream at the display's top rate does, for most of a scan. So does a
+        // VRR present with sync interval 1 once Tear-free VRR turned to it, or when the wait would
+        // cost the next picture its turn (`scan_sync::ScanWait::Latch`), in the swap chain.
+        let mode_tears = self.pacer.mode != PacingMode::Vsync;
+        let holds = !mode_tears
+            || self.vrr.distrusted
+            || (cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos"
+            )) && self.pacer.mode == PacingMode::HostTimes)
+            || self.vrr.sync == present::VrrSync::Present1
+            || (probe
+                && matches!(
+                    self.vrr.sync,
+                    present::VrrSync::Blank | present::VrrSync::Scan
+                ))
+            || (probe
+                && self.pacer.mode == PacingMode::HostTimes
+                && self.keeper_on
+                && self.keeper_repeats);
+        if holds {
+            // SAFETY: a live renderer.
+            self.direct_motion.presenting(Some(
+                self.direct_rules(unsafe { SDL_GetRenderWindow(renderer) }),
+            ));
+        }
+        let latch = if probe {
+            self.wait_out_scan(renderer, due_us)
+        } else {
+            false
+        };
+        let beam_before = self
+            .race_probe
+            .as_ref()
+            .filter(|_| probe)
+            .and_then(race_probe::RaceProbe::before);
+        let skips = probe
+            && self.skip_over_waiting
+            && !self.skipped.must_wait()
+            && self.vrr.sync != present::VrrSync::Blank
+            && self
+                .pacer
+                .skips_instead_of_waiting(self.plan.display.refresh_hz);
+        #[cfg(target_os = "linux")]
+        if probe {
+            // SAFETY: a live renderer.
+            self.glass
+                .request(unsafe { SDL_GetRenderWindow(renderer) }, session::now_us());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.window_target.before_present(
+                renderer as usize,
+                crate::sdl::window_target_frames(renderer),
+            );
+            // The host's mastering metadata for an HDR10 swapchain, again when it or the peak changes.
+            // Once HDR stops, the swapchain gets unknown metadata instead of keeping the last stream's.
+            let stream = self.texture.hdr_metadata().map(|m| {
+                crate::sdl::swapchain_hdr_metadata(&m, crate::sdl::output_peak_nits(renderer))
+            });
+            if let Some(metadata) = swapchain_metadata_change(stream, self.swapchain_hdr_metadata) {
+                if crate::sdl::output_decision() == Some(Ok(crate::handheld::Output::Pq)) {
+                    match metadata {
+                        Some(m) => eprintln!(
+                            "nightjar: HDR10 swapchain metadata: mastering {:.4}-{:.0} nits, MaxCLL {:.0}, MaxFALL {:.0}",
+                            m.min_luminance,
+                            m.max_luminance,
+                            m.max_content_light_level,
+                            m.max_frame_average_light_level
+                        ),
+                        None => eprintln!(
+                            "nightjar: HDR10 swapchain metadata: unknown (none passed on)"
+                        ),
+                    }
+                }
+                // SAFETY: a live renderer.
+                crate::sdl::set_swapchain_hdr_metadata(
+                    unsafe { SDL_GetRenderWindow(renderer) },
+                    metadata,
+                );
+                self.swapchain_hdr_metadata = Some(metadata);
+            }
+        }
+        if self.check_render_device_lost() {
+            if holds {
+                self.direct_motion.presenting(None);
+            }
+            let now = session::now_us();
+            return Flipped {
+                issued_us: now,
+                returned_us: now,
+                scan: None,
+                refused: false,
+                present_failed: false,
+                device_lost: true,
+            };
+        }
+        // With Frame Warp the hold came before its shift (`present`).
+        if probe && self.frame_warp.is_none() {
+            self.hold_for_turn(renderer);
+        }
+        let issued_us = session::now_us();
+        let blank = self.blank_present(renderer, probe);
+        // SAFETY: a live renderer.
+        let mut latched = false;
+        let (refused, present_failed) = unsafe {
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            let done = if blank.is_some() {
+                present::NoWait::Failed
+            } else {
+                self.present_one_waiting(renderer, skips)
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+            let done = if skips {
+                present::present_without_waiting(
+                    renderer,
+                    self.skipped.hold(),
+                    self.plan.display.refresh_hz,
+                )
+            } else if let Some(limit) = self
+                .reading_wait
+                .limit(self.plan.display.refresh_hz)
+                .filter(|_| {
+                    blank.is_none()
+                        && !latch
+                        && direct_motion::reads_input()
+                        && present::presents_at_vsync(renderer)
+                })
+            {
+                // Windows gives this thread keys and clicks the filter would send: it waits for its
+                // turn itself, reading them, where DXGI's own wait would keep them.
+                let done =
+                    present::present_without_waiting(renderer, limit, self.plan.display.refresh_hz);
+                self.reading_wait.done(done)
+            } else {
+                present::NoWait::Failed
+            };
+            if skips {
+                self.no_wait_present = !matches!(done, present::NoWait::Failed);
+            }
+            let failed = if let Some(ok) = blank {
+                !ok
+            } else {
+                match done {
+                    present::NoWait::Shown | present::NoWait::Refused => false,
+                    present::NoWait::PresentFailed => true,
+                    present::NoWait::Failed => {
+                        // Sync interval 1 shows the picture whole at the next refresh when the wait for
+                        // the scan would have cost the next picture its turn (`scan_sync::scan_wait`).
+                        latched = latch && present::present_adaptive(renderer, true);
+                        !latched && !SDL_RenderPresent(renderer)
+                    }
+                }
+            };
+            (done == present::NoWait::Refused, failed)
+        };
+        let device_lost =
+            crate::render_device::after_present_lost(present_failed, &self.plan.device);
+        if device_lost {
+            self.note_render_device_lost(crate::render_device::lost_reason().into());
+        } else if !refused && !present_failed {
+            self.texture.mark_d3d11_flushed();
+            #[cfg(target_os = "linux")]
+            if !skips || !self.no_wait_present {
+                phase::note_external_present();
+            }
+        }
+        #[cfg(windows)]
+        if present_failed {
+            self.texture.release_back_buffers();
+            self.last_output_size = (0, 0);
+        }
+        self.flip_guard.last_flip_us = Some(issued_us);
+        self.flip_guard.last_flip_latched = latched;
+        if latched {
+            self.scan_tally.latched += 1;
+        }
+        let returned_us = session::now_us();
+        if let Some(warp) = self.frame_warp.as_mut() {
+            warp.presented(returned_us);
+        }
+        #[cfg(target_os = "linux")]
+        if !device_lost {
+            self.window_target
+                .after_present(crate::sdl::window_target_frames(renderer));
+            self.video_only_presented(renderer);
+        }
+        if holds {
+            self.direct_motion.presenting(None);
+        }
+        let (fps, probe_tears) = (
+            f64::from(self.facts.fps),
+            self.vrr.probe_tears(self.pacer.mode),
+        );
+        let scan = self
+            .race_probe
+            .as_mut()
+            .filter(|_| probe && !refused && !device_lost)
+            .map(|probe| {
+                probe.after_present(renderer, beam_before, probe_tears, fps);
+                probe.report(beam_before)
+            });
+        Flipped {
+            issued_us,
+            returned_us,
+            scan,
+            refused,
+            present_failed,
+            device_lost,
         }
     }
 
@@ -1433,6 +1463,7 @@ impl Streaming {
             self.set_capture(window, self.captured);
         }
         let had_redraw = std::mem::replace(&mut self.needs_redraw, false);
+        self.monitor.redraw = had_redraw;
         let (flipped, by_kms) = match self.kms_flip(window, &mut draw_overlay, has_picture) {
             Some(flipped) => {
                 if scanned_out && let Some(p) = &mut picture {
