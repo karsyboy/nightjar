@@ -347,7 +347,7 @@ impl App {
             match SDL_EventType(event.r#type) {
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN => {
                     let swap = if self.streaming.is_some() {
-                        self.pads.swap_face_buttons
+                        split::menu_pads(self.split.as_ref(), &self.pads).swap_face_buttons
                     } else {
                         self.launcher.settings.swap_face_buttons
                     };

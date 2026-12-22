@@ -54,6 +54,70 @@ public class ControlCenterNavigationTest {
         forgetDevice();
     }
 
+    /** A split screen of Hades and Celeste, with {@code shown} in the Control Center. */
+    static StreamMenu.Split split(int shown, java.util.function.Consumer<String> showOther) {
+        StreamMenu.Split split = new StreamMenu.Split();
+        split.names[0] = "Left · Hades";
+        split.names[1] = "Right · Celeste";
+        split.shown = shown;
+        split.showOther = showOther;
+        split.share = 60;
+        split.shareText = share -> "Left " + share + "% · Right " + (100 - share) + "%";
+        split.shareChange = share -> { };
+        return split;
+    }
+
+    /** One Control Center for both sides: it names them, and the left stick's click, F6 or the other's pill shows that one. */
+    @Test
+    public void aSplitScreensControlCenterSwitchesSidesOnTheTabItIsOn() throws Exception {
+        StreamMenu.gamepadForTest = true;
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            List<String> asked = new ArrayList<>();
+            StreamMenu.Options state = everything(NvApp.Role.STREAM);
+            state.splitScreenOffered = true;
+            state.split = split(0, asked::add);
+            StreamMenu menu = open(activity, state, new ArrayList<>(), null);
+            ControlCenterDock dock = menu.sheet();
+            assertEquals("Left · Hades", dock.side(0).getText().toString());
+            assertTrue(dock.side(0).isSelected());
+            assertFalse(dock.side(1).isSelected());
+            dock.side(0).performClick();
+            assertTrue("it shows this side already", asked.isEmpty());
+            dock.side(1).performClick();
+            menu.select(ControlCenterModel.AUDIO);
+            press(menu, KeyEvent.KEYCODE_BUTTON_THUMBL);
+            press(menu, KeyEvent.KEYCODE_F6);
+            assertEquals(Arrays.asList(ControlCenterModel.QUICK, ControlCenterModel.AUDIO, ControlCenterModel.AUDIO), asked);
+        }
+    }
+
+    /** Split screen is a tab of its own, the last the triggers step to, with the choices themselves on a split side. */
+    @Test
+    public void splitScreenIsATabOfItsOwn() throws Exception {
+        StreamMenu.gamepadForTest = true;
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            List<StreamMenu.Item> chosen = new ArrayList<>();
+            StreamMenu.Options state = everything(NvApp.Role.STREAM);
+            state.splitScreenOffered = true;
+            StreamMenu menu = open(activity, state, chosen, null);
+            assertNull("a stream alone has no sides", menu.sheet().side(0));
+            for (int i = 0; i < 4; i++) press(menu, KeyEvent.KEYCODE_BUTTON_R2);
+            assertEquals(ControlCenterModel.SPLIT, menu.module());
+            assertNotNull("a stream alone adds a second PC here", menu.row(SPLIT_SCREEN));
+            menu.sheet().dismiss();
+
+            state.split = split(0, tab -> { });
+            StreamMenu side = open(activity, state, chosen, null);
+            side.select(ControlCenterModel.SPLIT);
+            assertNull(side.row(SPLIT_SCREEN));
+            side.row(SPLIT_SELECTOR).performClick();
+            side.row(SPLIT_END).performClick();
+            assertEquals(Arrays.asList(SPLIT_SELECTOR, SPLIT_END), chosen);
+        }
+    }
+
     @Test
     public void triggersStepThroughTheFourTabsAndBumpersRunShortcuts() throws Exception {
         StreamMenu.gamepadForTest = true;

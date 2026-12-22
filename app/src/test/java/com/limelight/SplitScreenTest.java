@@ -124,4 +124,19 @@ public class SplitScreenTest {
         assertTrue(text.contains("android.window.PROPERTY_ACTIVITY_EMBEDDING_SPLITS_ENABLED"));
         assertNotNull(SplitScreenService.class);
     }
+
+    @Test
+    public void theSideThatOpenedTheControlCenterDrivesItUntilItCloses() {
+        int driver = SplitScreen.panelDriver(SplitScreenService.NO_SIDE, 0);
+        assertEquals(0, driver);
+        assertEquals("shown on the other side, it keeps its driver", 0, SplitScreen.panelDriver(driver, 1));
+        assertEquals(SplitScreenService.NO_SIDE, SplitScreen.panelDriver(driver, SplitScreenService.NO_SIDE));
+    }
+
+    @Test
+    public void aStickOrHatSteersTheOpenMenuOneDirectionAtATime() {
+        assertEquals(0, SplitDialogInput.direction(0.3f, -0.4f));
+        assertEquals(android.view.KeyEvent.KEYCODE_DPAD_UP, SplitDialogInput.direction(0.3f, -1f));
+        assertEquals(android.view.KeyEvent.KEYCODE_DPAD_RIGHT, SplitDialogInput.direction(0.9f, 0.6f));
+    }
 }

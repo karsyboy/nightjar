@@ -460,6 +460,12 @@ public final class ActionSheet extends BottomSheetDialog {
         return row;
     }
 
+    /** A switch in {@link #addRowGroup}, as Settings has one. A click flips {@code isChecked()} before its listener runs. */
+    public com.google.android.material.materialswitch.MaterialSwitch addSwitchRow(LinearLayout group, CharSequence label,
+                                                                                 boolean checked) {
+        return ActionSheetRows.addSwitchRow(getContext(), group, label, checked);
+    }
+
     /**
      * A slider in {@link #addRowGroup}, its name and value over it. The whole row takes the ring while the slider has the focus;
      * D-pad left and right move it. Answers the line showing the value.

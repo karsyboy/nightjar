@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Point;
 import android.view.Display;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
@@ -14,6 +15,7 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.preferences.StreamProfiles;
 import com.limelight.ui.ActionSheet;
+import com.limelight.ui.BitrateSlider;
 import com.limelight.ui.MenuRow;
 import com.limelight.ui.StepSlider;
 import com.limelight.utils.ServerHelper;
@@ -34,9 +36,6 @@ import java.util.Map;
 public final class SplitScreenSetup {
     /** The resolutions offered besides the screen's own, as {width, height}. */
     static final int[][] RESOLUTIONS = {{3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}};
-    /** The bitrates offered besides Automatic, in Mbps. */
-    static final int[] BITRATES_MBPS = {10, 20, 30, 40, 60, 80, 100, 150, 200};
-
     /** One side as the sheet sets it up. */
     static final class Side {
         ComputerDetails pc;
@@ -56,6 +55,8 @@ public final class SplitScreenSetup {
     /** Null: the screen's own. */
     private int[] resolution;
     private int bitrateKbps;
+    /** Shows the bitrate again after what it depends on (Automatic, a side's codec, the resolution) changed. */
+    private Runnable showBitrate = () -> {};
     private int share = 50;
     private final Side[] sides = {new Side(), new Side()};
 
@@ -75,6 +76,11 @@ public final class SplitScreenSetup {
             if (pc != null && pc.pairState == PairingManager.PairState.PAIRED) paired.add(pc);
         }
         return paired;
+    }
+
+    /** Whether Home offers split screen: two paired PCs, on a device that can show two streams side by side. */
+    public static boolean offered(Activity activity, List<ComputerDetails> all) {
+        return paired(all).size() >= 2 && GameSplitSide.available(activity);
     }
 
     /** Opens the setup from Home, for any two of the paired PCs in {@code all}. */
@@ -134,11 +140,6 @@ public final class SplitScreenSetup {
         return activity.getString(R.string.split_screen_resolution_own, own[0], own[1]);
     }
 
-    private String bitrateText(int kbps) {
-        return kbps == 0 ? activity.getString(R.string.fec_choice_auto)
-                : activity.getString(R.string.split_screen_mbps, kbps / 1000);
-    }
-
     private String shareText() {
         return activity.getString(R.string.split_screen_share_value, sideName(0), share, sideName(1), 100 - share);
     }
@@ -159,6 +160,8 @@ public final class SplitScreenSetup {
                     layout = choice;
                     sheet.goBack();
                     fill();
+                    // The page is drawn again for the sides' new names: a controller stays on this row, its first.
+                    sheet.focusFirstAction();
                 });
             }
         }));
@@ -170,6 +173,7 @@ public final class SplitScreenSetup {
                     activity.getString(R.string.split_screen_resolution_own, own[0], own[1])).setOnClickListener(c -> {
                 resolution = null;
                 sheet.goBack();
+                showBitrate.run();
                 resolutionRow.setValue(resolutionText());
             });
             for (int[] size : RESOLUTIONS) {
@@ -177,40 +181,86 @@ public final class SplitScreenSetup {
                 sheet.addAction(current ? R.drawable.ic_check : 0, size[0] + " × " + size[1]).setOnClickListener(c -> {
                     resolution = size;
                     sheet.goBack();
+                    showBitrate.run();
                     resolutionRow.setValue(resolutionText());
                 });
             }
         }));
-        MenuRow bitrateRow = sheet.addStatusRow(screen, activity.getString(R.string.native_info_bitrate), bitrateText(bitrateKbps));
-        bitrateRow.setOnClickListener(v -> sheet.showActionPage(v, activity.getString(R.string.native_info_bitrate), () -> {
-            sheet.setSubtitle(activity.getString(R.string.split_screen_bitrate_help));
-            sheet.addAction(bitrateKbps == 0 ? R.drawable.ic_check : 0, bitrateText(0)).setOnClickListener(c -> {
-                bitrateKbps = 0;
-                sheet.goBack();
-                bitrateRow.setValue(bitrateText(0));
-            });
-            for (int mbps : BITRATES_MBPS) {
-                sheet.addAction(bitrateKbps == mbps * 1000 ? R.drawable.ic_check : 0, bitrateText(mbps * 1000))
-                        .setOnClickListener(c -> {
-                            bitrateKbps = mbps * 1000;
-                            sheet.goBack();
-                            bitrateRow.setValue(bitrateText(bitrateKbps));
-                        });
-            }
-        }));
-        StepSlider slider = new StepSlider(activity);
-        slider.setMax((90 - 10) / 5);
-        slider.setPosition((share - 10) / 5);
+        addBitrate(screen);
+        StepSlider slider = shareSlider(activity, share);
         android.widget.TextView shareValue = sheet.addSliderRow(screen, activity.getString(R.string.split_screen_share),
                 shareText(), slider);
         slider.setOnPositionChangeListener((changed, position) -> {
-            share = 10 + position * 5;
+            share = shareAt(position);
             shareValue.setText(shareText());
         });
         for (int side = 0; side < 2; side++) fillSide(side);
+        sheet.setFirstAction(layoutRow);
         sheet.addFooterAction(R.drawable.ic_play, activity.getString(R.string.split_screen_start), false)
                 .setOnClickListener(v -> start());
         sheet.show();
+    }
+
+    /** The whole screen's bitrate as Settings has a stream's: Automatic, or off, the same slider. */
+    private void addBitrate(LinearLayout group) {
+        android.widget.CompoundButton automatic = sheet.addSwitchRow(group,
+                activity.getString(R.string.title_automatic_bitrate), bitrateKbps == 0);
+        StepSlider slider = new StepSlider(activity);
+        slider.setKeyStep(1);
+        slider.setPositionText(position -> BitrateSlider.text(activity, BitrateSlider.kbps(position, pyrowave())));
+        android.widget.TextView value = sheet.addSliderRow(group, activity.getString(R.string.native_info_bitrate), "", slider);
+        View row = (View) slider.getParent();
+        showBitrate = () -> {
+            boolean pyrowave = pyrowave();
+            slider.setMax(BitrateSlider.maxProgress(pyrowave));
+            slider.setPosition(BitrateSlider.progress(shownKbps(), pyrowave));
+            if (bitrateKbps != 0) bitrateKbps = BitrateSlider.kbps(slider.getPosition(), pyrowave);
+            value.setText(BitrateSlider.text(activity, shownKbps()));
+            row.setVisibility(bitrateKbps == 0 ? View.GONE : View.VISIBLE);
+        };
+        showBitrate.run();
+        slider.setOnPositionChangeListener((changed, position) -> {
+            bitrateKbps = BitrateSlider.kbps(position, pyrowave());
+            value.setText(BitrateSlider.text(activity, bitrateKbps));
+        });
+        automatic.setOnClickListener(v -> {
+            bitrateKbps = automatic.isChecked() ? 0 : shownKbps();
+            showBitrate.run();
+        });
+    }
+
+    /** Whether a side's settings choose PyroWave, whose bitrates go higher: the slider reaches them then, as in Settings. */
+    private boolean pyrowave() {
+        StreamProfiles.Snapshot profiles = StreamProfiles.load(activity);
+        for (Side side : sides) {
+            com.limelight.preferences.PreferenceConfiguration.FormatOption chosen =
+                    side.profile == null ? null : profiles.valuesOrEmpty(side.profile).codec;
+            if (chosen == null) chosen = com.limelight.preferences.PreferenceConfiguration.readPreferences(activity).videoFormat;
+            if (chosen == com.limelight.preferences.PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) return true;
+        }
+        return false;
+    }
+
+    /** The bitrate chosen, or what Automatic gives the whole screen: where the slider starts once it is turned off. */
+    private int shownKbps() {
+        if (bitrateKbps != 0) return bitrateKbps;
+        int[] full = fullSize();
+        return SplitScreen.survivorStream(full[0], full[1],
+                com.limelight.preferences.PreferenceConfiguration.readPreferences(activity).fps, 0)[2];
+    }
+
+    /** The first side's share of the bitrate, 10 to 90 percent in steps of 5, as the setup and the Control Center have it. */
+    public static StepSlider shareSlider(android.content.Context context, int share) {
+        StepSlider slider = new StepSlider(context);
+        slider.setMax((90 - 10) / 5);
+        slider.setPosition((share - 10) / 5);
+        slider.setKeyStep(1);
+        return slider;
+    }
+
+    /** The share at a position of {@link #shareSlider}. */
+    public static int shareAt(int position) {
+        return 10 + position * 5;
     }
 
     private void fillSide(int index) {
@@ -235,7 +285,8 @@ public final class SplitScreenSetup {
                                 side.pc = pc;
                                 sheet.goBack();
                                 pcRow.setValue(pc.displayName());
-                                gameRow.setValue(activity.getString(R.string.split_screen_pick_game));
+                                gameRow.setValue(side.app == null ? activity.getString(R.string.split_screen_pick_game)
+                                        : side.app.getAppName());
                             });
                 }
             }));
@@ -272,6 +323,7 @@ public final class SplitScreenSetup {
                     activity.getString(R.string.split_screen_profile_usual)).setOnClickListener(c -> {
                 side.profile = null;
                 sheet.goBack();
+                showBitrate.run();
                 profileRow.setValue(profileName(profiles, side));
             });
             for (Map.Entry<String, String> profile : profiles.names.entrySet()) {
@@ -279,6 +331,7 @@ public final class SplitScreenSetup {
                         .setOnClickListener(c -> {
                             side.profile = profile.getKey();
                             sheet.goBack();
+                            showBitrate.run();
                             profileRow.setValue(profileName(profiles, side));
                         });
             }

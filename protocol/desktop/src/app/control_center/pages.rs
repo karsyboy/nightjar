@@ -1860,6 +1860,7 @@ mod control_center_80_shots {
                 input: input_source::InputSource::Pad(glyphs::Style::Xbox),
                 sub_page: false,
                 side: None,
+                sides: None,
             };
             let mut volume = 0.75_f32;
             let mut muted = false;
@@ -1904,6 +1905,7 @@ mod control_center_80_shots {
                                         None,
                                     );
                                 }
+                                DrawerTab::Split => {}
                             }
                         },
                         |ui| {

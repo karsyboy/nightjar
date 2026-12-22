@@ -259,7 +259,7 @@ impl Streaming {
                 })
             },
             // The launch curtain's A and B are the main loop's (`curtain_press`).
-            pads: !self.menu_visible
+            pads: (!self.menu_visible || self.split_pads_play())
                 && !held
                 && !self.curtain_down()
                 && self.facts.role != AppRole::RemoteMonitor

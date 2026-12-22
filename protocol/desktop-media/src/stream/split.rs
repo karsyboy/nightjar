@@ -44,6 +44,9 @@ pub(super) struct SplitState {
     /// A split screen panel over the streams (the screen selector) takes the keys and controllers:
     /// nothing goes to this side's PC until it closes ([`Streaming::set_split_input_held`]).
     pub(super) input_held: bool,
+    /// The Control Center shows this side while the other side's controllers drive it: this
+    /// side's controllers play on ([`Streaming::set_split_pads_play`]).
+    pub(super) pads_play: bool,
     /// The picture this side drew into the presenting side's frame, until that present went out
     /// ([`Streaming::split_presented`]).
     frame: Option<present::Pending>,
@@ -254,6 +257,48 @@ impl Streaming {
     /// Whether a split screen panel holds this side's input ([`Self::set_split_input_held`]).
     pub fn split_input_held(&self) -> bool {
         self.split.as_ref().is_some_and(|state| state.input_held)
+    }
+
+    /// The Control Center shows this side, opened and driven by the other side's controllers:
+    /// this side's own keep playing meanwhile, where a menu of its own would hold them.
+    pub fn set_split_pads_play(&mut self, play: bool) {
+        if play || self.split.is_some() {
+            self.split.get_or_insert_with(Default::default).pads_play = play;
+        }
+    }
+
+    /// Whether this side's controllers play on under the Control Center
+    /// ([`Self::set_split_pads_play`]).
+    pub fn split_pads_play(&self) -> bool {
+        self.split.as_ref().is_some_and(|state| state.pads_play)
+    }
+
+    /// Split screen's one Control Center goes from this side to `other`, open throughout: this
+    /// side's menu ends and the other's begins, without giving the pointer back to a game between
+    /// the two, which would hide the cursor that clicked and move it. The pointer goes back where
+    /// it was before the Control Center opened once it closes. False while a page that waits for
+    /// this side's PC keeps it here.
+    pub fn hand_menu_to(&mut self, other: &mut Streaming, window: *mut SDL_Window) -> bool {
+        if !self.menu_visible || self.session_page_busy {
+            return false;
+        }
+        self.menu_visible = false;
+        self.end_menu_pages(window);
+        self.text_field.apply(window, false);
+        let captured = self
+            .overlay_capture
+            .set_menu(false, false, self.curtain_down())
+            .unwrap_or(false);
+        other.menu_visible = true;
+        other.refresh_host_audio();
+        other.text_field.apply(window, true);
+        // Only what was captured before is kept: nothing is captured while the menu is up.
+        let _ = other
+            .overlay_capture
+            .set_menu(true, captured, other.curtain_down());
+        self.needs_redraw = true;
+        other.needs_redraw = true;
+        true
     }
 
     /// The half this stream draws in, if it shares the window.

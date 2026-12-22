@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="split_screen">Podzielony ekran</string>
-    <string name="split_screen_row">Dwa komputery na jednym ekranie</string>
     <string name="split_screen_summary">Dwie gry z dwóch komputerów na jednym ekranie. Każda strona przesyła połowę wybranej tu rozdzielczości i część przepływności.</string>
     <string name="split_screen_add_help">Graj w grę z drugiego komputera obok tej: ten strumień zachowuje swoją połowę.</string>
     <string name="split_screen_needs_two">Podzielony ekran wymaga dwóch sparowanych komputerów. Najpierw sparuj kolejny komputer.</string>
@@ -17,7 +16,6 @@
     <string name="split_screen_layout_help">Obok siebie dzieli ekran pionowo na pół; góra i dół dzieli go poziomo.</string>
     <string name="split_screen_resolution_own">Własna ekranu (%1$d×%2$d)</string>
     <string name="split_screen_resolution_help">Całego ekranu: każda strona przesyła jej połowę.</string>
-    <string name="split_screen_bitrate_help">Całego ekranu, dzielona między obie strony. Automatyczna to ta, od której zacząłby strumień całego ekranu.</string>
     <string name="split_screen_share">Podział przepływności</string>
     <string name="split_screen_pick_pc">Wybierz komputer</string>
     <string name="split_screen_pick_game">Wybierz grę</string>

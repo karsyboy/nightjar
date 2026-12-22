@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="split_screen">分屏</string>
-    <string name="split_screen_row">一块屏幕上的两台电脑</string>
     <string name="split_screen_summary">在一个屏幕上玩两台电脑的两款游戏。每一侧串流此处所选分辨率的一半和一部分码率。</string>
     <string name="split_screen_add_help">在这款游戏旁边玩第二台电脑的游戏：此串流保留它的一半。</string>
     <string name="split_screen_needs_two">分屏需要两台已配对的电脑。请先配对另一台电脑。</string>
@@ -17,7 +16,6 @@
     <string name="split_screen_layout_help">左右从中间竖着分开屏幕；上下横着分开。</string>
     <string name="split_screen_resolution_own">屏幕自身（%1$d×%2$d）</string>
     <string name="split_screen_resolution_help">整个屏幕的分辨率：每一侧串流其中一半。</string>
-    <string name="split_screen_bitrate_help">整个屏幕的码率，两侧共享。自动使用整个屏幕的串流开始时会用的码率。</string>
     <string name="split_screen_share">码率分配</string>
     <string name="split_screen_pick_pc">选择电脑</string>
     <string name="split_screen_pick_game">选择游戏</string>

@@ -95,24 +95,24 @@ public abstract class GameSplitSide extends Game {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        return split.forward(event) || super.dispatchKeyEvent(event);
+        return split.route(event, false) || super.dispatchKeyEvent(event);
     }
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        return split.forward(event) || super.dispatchGenericMotionEvent(event);
+        return split.route(event, false) || super.dispatchGenericMotionEvent(event);
     }
 
     // The stream view hands keys over before the window dispatches them (StreamView.onKeyPreIme): the
     // other side's are handed on from here too.
     @Override
     public boolean handleKeyDown(KeyEvent event) {
-        return split.forward(event) || super.handleKeyDown(event);
+        return split.route(event, false) || super.handleKeyDown(event);
     }
 
     @Override
     public boolean handleKeyUp(KeyEvent event) {
-        return split.forward(event) || super.handleKeyUp(event);
+        return split.route(event, false) || super.handleKeyUp(event);
     }
 
     /** A key the other side received for this one: played as the stream view plays its own. */
@@ -138,14 +138,21 @@ public abstract class GameSplitSide extends Game {
         adaptation.applyBitrateFromMenu(kbps);
     }
 
-    /** Who plays where, the share or the selector changed. */
+    /** Who plays where, the share, a side's game or the selector changed. */
     void splitStateChanged() {
         if (splitSelector != null) splitSelector.refresh();
     }
 
-    /** The split screen page of the stream menu. */
-    void showSplitMenu() {
-        splitSelector.showMenu();
+    /** What the Control Center needs of split screen: the two sides it shows, and the split screen tab. */
+    com.limelight.ui.StreamMenu.Split splitOptions() {
+        com.limelight.ui.StreamMenu.Split options = new com.limelight.ui.StreamMenu.Split();
+        for (int i = 0; i < 2; i++) options.names[i] = splitSelector.sideTitle(i);
+        options.shown = split.side();
+        options.showOther = split::showOtherInPanel;
+        options.share = split.share();
+        options.shareText = splitSelector::shareText;
+        options.shareChange = split::setShare;
+        return options;
     }
 
     /** The other side ended: this one reconnects across the whole screen, at the whole bitrate. */

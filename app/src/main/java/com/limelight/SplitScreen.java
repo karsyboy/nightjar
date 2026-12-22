@@ -120,6 +120,17 @@ final class SplitScreen {
         }
     }
 
+    /** The side whose inputs drive the one Control Center now that it shows {@code shown}, or closed (-1); -1 for none. */
+    static int panelDriver(int driver, int shown) {
+        try {
+            JSONObject answer = ask(new JSONObject().put("op", "panel").put("driver", driver < 0 ? JSONObject.NULL : driver)
+                    .put("shown", Math.max(shown, 0)).put("open", shown >= 0));
+            return answer.isNull("driver") ? -1 : answer.getInt("driver");
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     /**
      * Makes a split side's settings, read from its own PC's profile, its half's: its size and its
      * share of the bitrate, its own sound output and microphone. Everything a stream in another

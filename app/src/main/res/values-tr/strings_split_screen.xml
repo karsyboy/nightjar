@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="split_screen">Bölünmüş ekran</string>
-    <string name="split_screen_row">Tek ekranda iki PC</string>
     <string name="split_screen_summary">İki PC\'den iki oyun tek ekranda. Her taraf burada seçilen çözünürlüğün yarısını ve bit hızının bir payını yayınlar.</string>
     <string name="split_screen_add_help">İkinci bir PC\'nin oyununu bunun yanında oynayın: bu yayın kendi yarısını korur.</string>
     <string name="split_screen_needs_two">Bölünmüş ekran için iki eşleştirilmiş PC gerekir. Önce başka bir PC eşleştirin.</string>
@@ -17,7 +16,6 @@
     <string name="split_screen_layout_help">Yan yana, ekranı ortadan dikey böler; üst ve alt ise yatay böler.</string>
     <string name="split_screen_resolution_own">Ekranın kendisi (%1$d×%2$d)</string>
     <string name="split_screen_resolution_help">Tüm ekranınki: her taraf bunun yarısını yayınlar.</string>
-    <string name="split_screen_bitrate_help">Tüm ekranınki, iki tarafça paylaşılır. Otomatik, tüm ekranın yayınının başlayacağı değeri verir.</string>
     <string name="split_screen_share">Bit hızı payı</string>
     <string name="split_screen_pick_pc">Bir PC seçin</string>
     <string name="split_screen_pick_game">Bir oyun seçin</string>

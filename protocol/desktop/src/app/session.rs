@@ -464,13 +464,7 @@ impl App {
         // Surface an available in-app host update silently inside the Control Center only when
         // leaving the stream returns to the launcher (otherwise exiting kills the background
         // update worker); stream-start toast is opt-in only (hidden by default).
-        self.overlay.host_update_version = (!closes_app && !second_screen::this_process())
-            .then(|| {
-                self.hosts
-                    .get(streaming.host_id)
-                    .and_then(|h| h.ui_view().update_offer().map(str::to_owned))
-            })
-            .flatten();
+        self.overlay.host_update_version = self.host_update_offer(&streaming);
         if let Some(toast) = host_update_start_toast(
             settings.hide_connection_warnings,
             self.overlay.host_update_version.as_deref(),
@@ -623,6 +617,17 @@ impl App {
         if failed && let Some((streaming, _)) = self.streaming.as_mut() {
             streaming.show_toast(tr("The second screen could not be opened."));
         }
+    }
+
+    /// The host update the Control Center offers during this stream, if leaving it returns to the
+    /// launcher, which installs it.
+    pub(crate) fn host_update_offer(&self, streaming: &Streaming) -> Option<String> {
+        if streaming.closes_app || second_screen::this_process() {
+            return None;
+        }
+        self.hosts
+            .get(streaming.host_id)
+            .and_then(|h| h.ui_view().update_offer().map(str::to_owned))
     }
 
     /// Use the same choice for the Control Center's warning and the actual
@@ -1000,7 +1005,10 @@ impl App {
         let sc26_route_local = launcher::sc26_stream_local_routing_allowed(
             focused,
             away,
-            streaming.menu_visible || streaming.curtain_down() || local_overlay_open,
+            // Split screen: these controllers play on under a menu the other side's drive.
+            (streaming.menu_visible && !streaming.split_pads_play())
+                || streaming.curtain_down()
+                || local_overlay_open,
         );
         streaming.drain_notices(&mut self.pads, away, local_overlay_open);
         // Session locked or unlocked since the last frame: mute and restore once, on
@@ -2031,7 +2039,10 @@ impl App {
         self.follow_steam_overlay();
         // Split screen: the selector takes what moves the inputs, and the other side's
         // controllers play there.
-        if self.split_selector_event(event) || self.split_route_event(event) {
+        if self.split_selector_event(event)
+            || self.split_panel_event(event)
+            || self.split_route_event(event)
+        {
             self.split_release(event);
             return;
         }
@@ -3245,7 +3256,7 @@ impl App {
     /// controller. When local routing is inactive (or transitions `true -> false`), drops all
     /// drained events and cleanly cancels any trackpad click still held in `self.gui` without
     /// activating hovered buttons (`nightjar#418`).
-    fn handle_sc26_stream_pointer(
+    pub(super) fn handle_sc26_stream_pointer(
         &mut self,
         events: &[nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent],
         sc26_route_local: bool,

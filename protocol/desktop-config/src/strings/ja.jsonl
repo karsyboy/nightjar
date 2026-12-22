@@ -2915,8 +2915,6 @@
 ["Press up or down on a controller to move it. Arrow keys move the keyboard and mouse.", "コントローラーの上下を押すと、そのコントローラーを移動します。矢印キーでキーボードとマウスを移動します。"]
 ["Play a second PC's game beside this one: this stream keeps its half.", "2 台目の PC のゲームをこのゲームの横でプレイします。このストリームは半分を使います。"]
 ["Who plays where", "誰がどこでプレイするか"]
-["This page acts on {}.", "このページは {} に対して操作します。"]
-["Show the other side: {}", "もう一方を表示: {}"]
 ["End this side", "この側を終了"]
 ["The other side could not start.", "もう一方を開始できませんでした。"]
 ["{} on {}", "{1} の {0}"]
