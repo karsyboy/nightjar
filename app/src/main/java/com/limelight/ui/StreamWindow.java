@@ -20,6 +20,20 @@ public interface StreamWindow {
      */
     boolean isWindowedStream();
 
+    /**
+     * The window token this stream's dialogs stand on instead of its own, or null: a split screen side's own windows end
+     * at its half, so its dialogs stand on a screen over both.
+     */
+    default android.os.IBinder dialogToken() {
+        return null;
+    }
+
+    /** Has a dialog's window, not shown yet, stand where {@code owner}'s dialogs do ({@link #dialogToken}). */
+    static void stand(android.view.Window window, android.app.Activity owner) {
+        android.os.IBinder token = owner instanceof StreamWindow ? ((StreamWindow) owner).dialogToken() : null;
+        if (token != null && window != null) window.getAttributes().token = token;
+    }
+
     /** Called when Safe Fit / cutout / hinge padding changes on the stream's root frame. */
     default void onSafeAreaChanged(int left, int top, int right, int bottom) {
     }

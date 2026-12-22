@@ -9,6 +9,8 @@ import android.view.MotionEvent;
 
 import androidx.window.RequiresWindowSdkExtension;
 import androidx.window.WindowSdkExtensions;
+import androidx.window.embedding.ActivityFilter;
+import androidx.window.embedding.ActivityRule;
 import androidx.window.embedding.DividerAttributes;
 import androidx.window.embedding.EmbeddingAspectRatio;
 import androidx.window.embedding.RuleController;
@@ -18,7 +20,9 @@ import androidx.window.embedding.SplitPairFilter;
 import androidx.window.embedding.SplitPairRule;
 import androidx.window.embedding.SplitRule;
 
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 
 /**
  * One side's stream in split screen (see {@link SplitScreen}): the same activity as {@link Game}, in a
@@ -41,6 +45,7 @@ public abstract class GameSplitSide extends Game {
 
     SplitSide split;
     SplitSelector splitSelector;
+    SplitStage splitStage;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -59,6 +64,7 @@ public abstract class GameSplitSide extends Game {
         com.limelight.binding.input.ControllerHandler.setPadsOfThisProcess(split::ownsPad);
         split.bind();
         splitSelector = new SplitSelector(this);
+        splitStage = new SplitStage(this);
         super.onCreate(savedInstanceState);
         Intent second = getIntent().getParcelableExtra(EXTRA_SECOND);
         if (second != null) {
@@ -71,11 +77,25 @@ public abstract class GameSplitSide extends Game {
     protected void onDestroy() {
         splitSelector.dismiss();
         super.onDestroy();
+        splitStage.release();
         alive--;
         split.release(isFinishing());
-        if (isFinishing()) {
-            GameSecondary.endProcessLater(() -> alive, connectionStopThread);
-        }
+        if (isFinishing()) endUnusedProcess(connectionStopThread);
+    }
+
+    /** Ends this process once no stream is left in it and the other side does not need it ({@link SplitKeeper}). */
+    static void endUnusedProcess(Thread stopping) {
+        GameSecondary.endProcessLater(() -> alive + (SplitKeeper.holds() ? 1 : 0), stopping);
+    }
+
+    @Override
+    protected boolean playsWhilePaused() {
+        return split != null && !split.alone();
+    }
+
+    @Override
+    public android.os.IBinder dialogToken() {
+        return splitStage == null ? null : splitStage.token();
     }
 
     /** Made again in place: the stops on the way must not finish it (a root's finish ends the whole task). */
@@ -200,6 +220,12 @@ public abstract class GameSplitSide extends Game {
                 .setFinishSecondaryWithPrimary(SplitRule.FinishBehavior.NEVER)
                 .setClearTop(false)
                 .build();
-        RuleController.getInstance(context).setRules(Collections.singleton(rule));
+        // What stands over both sides: across the whole task, never beside one of them.
+        ActivityRule over = new ActivityRule.Builder(new HashSet<>(Arrays.asList(
+                new ActivityFilter(new ComponentName(context, SplitOverlayFirst.class), null),
+                new ActivityFilter(new ComponentName(context, SplitOverlaySecond.class), null))))
+                .setAlwaysExpand(true)
+                .build();
+        RuleController.getInstance(context).setRules(new HashSet<>(Arrays.asList(rule, over)));
     }
 }

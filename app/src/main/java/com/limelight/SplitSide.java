@@ -83,7 +83,18 @@ final class SplitSide implements ServiceConnection {
     void bind() {
         bound = game.bindService(new Intent(game, SplitScreenService.class), this,
                 Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+        if (side == 1) {
+            keeping = game.bindService(new Intent(game, SplitKeeper.class), keeper,
+                    Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+        }
     }
+
+    private boolean keeping;
+    /** {@link SplitKeeper} has nothing to say. */
+    private final ServiceConnection keeper = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder service) {}
+        @Override public void onServiceDisconnected(ComponentName name) {}
+    };
 
     /**
      * This side's activity goes. With {@code ended} its stream is over and the other side is told, so
@@ -94,6 +105,10 @@ final class SplitSide implements ServiceConnection {
         if (bound) {
             game.unbindService(this);
             bound = false;
+        }
+        if (keeping) {
+            game.unbindService(keeper);
+            keeping = false;
         }
         coordinator = null;
         peer = null;
@@ -187,6 +202,11 @@ final class SplitSide implements ServiceConnection {
         Bundle data = new Bundle();
         data.putString(SplitScreenService.KEY_TAB, tab);
         send(SplitScreenService.MSG_PANEL_SHOW, 1 - side, data);
+    }
+
+    /** Both sides are there: neither is alone, nor still on its way. */
+    boolean hasPeer() {
+        return !alone && peer != null;
     }
 
     boolean selectorOpen() {

@@ -274,6 +274,7 @@ public final class ActionSheet extends BottomSheetDialog {
                 attachBlurPreDraw();
             }
         }
+        StreamWindow.stand(getWindow(), owner);
         try {
             super.show();
         } catch (RuntimeException e) {
@@ -655,7 +656,10 @@ public final class ActionSheet extends BottomSheetDialog {
      */
     public static void keepSystemBarsHidden(android.app.Dialog dialog, android.app.Activity owner) {
         android.view.Window window = dialog.getWindow();
-        if (window == null || !hidesSystemBars(ViewCompat.getRootWindowInsets(owner.getWindow().getDecorView()))) return;
+        // Over a whole split screen the stream's own window says nothing of the bars yet; it never shows them.
+        boolean overBoth = owner instanceof StreamWindow && ((StreamWindow) owner).dialogToken() != null;
+        if (window == null || !overBoth
+                && !hidesSystemBars(ViewCompat.getRootWindowInsets(owner.getWindow().getDecorView()))) return;
         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());
         controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         controller.hide(WindowInsetsCompat.Type.systemBars());
