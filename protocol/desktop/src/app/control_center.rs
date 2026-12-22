@@ -191,6 +191,7 @@ fn dock_now(
         usb: s.usb.is_some() || s.usb_refused.is_some(),
         controller_settings: !s.closes_app,
         guests: s.guests.shown(),
+        split_screen: overlay.split_card.is_some() || overlay.split_add.is_some(),
         suspend: s.quick_suspend.tile(),
         dvr: s
             .dvr_menu()
@@ -274,6 +275,12 @@ fn telemetry_header(s: &Streaming, mode_line: &str) -> (String, Option<[u8; 3]>)
     (parts.join(" · "), dot)
 }
 
+/// Split screen: the half of the window of the side whose Control Center is open, in points.
+fn split_side(ctx: &egui::Context, s: &Streaming) -> Option<egui::Rect> {
+    s.split_view()
+        .map(|view| super::overlay::split_half_points(ctx, view.area))
+}
+
 /// A page of the Control Center that no module draws (Session and graphics, Shortcuts & help):
 /// it stands in the dock's frame with the tab bar at rest, as a page a card opened does, and brings
 /// its own ways back, so no footer is pinned under it.
@@ -296,6 +303,7 @@ pub(crate) fn show_page(
         surface: surface(ctx),
         input: overlay.input,
         sub_page: true,
+        side: split_side(ctx, s),
     };
     let menu_focus = &mut overlay.menu.focus;
     center::show(
@@ -358,6 +366,11 @@ pub(crate) fn show(
     let (heading, line, telemetry_dot) = if overlay.menu.page == stream_menu::Page::Grid {
         let (h, mode_line) = s.menu_header();
         let (telemetry, dot) = telemetry_header(s, &mode_line);
+        // Split screen: the side it acts on comes first, as its half is outlined.
+        let h = match overlay.split_card.as_ref() {
+            Some(card) => format!("{} · {h}", tr(card.current.label(card.layout))),
+            None => h,
+        };
         (h, telemetry, dot)
     } else {
         (
@@ -373,6 +386,7 @@ pub(crate) fn show(
         surface: surface(ctx),
         input: overlay.input,
         sub_page: overlay.menu.page != stream_menu::Page::Grid,
+        side: split_side(ctx, s),
     };
     let swap = pads.swap_face_buttons;
     let mut host = pages::Host {
@@ -393,6 +407,9 @@ pub(crate) fn show(
         privacy_curtain: &mut overlay.privacy_curtain,
         monitor_switch: &mut overlay.monitor_switch,
         screenshot_after_menu: &mut overlay.screenshot_after_menu,
+        split_card: overlay.split_card.as_ref(),
+        split_add: overlay.split_add.as_mut(),
+        split_action: &mut overlay.split_action,
         next: None,
         select: None,
         shortcuts_changed: false,

@@ -15,6 +15,7 @@ mod launcher;
 mod overlay;
 mod renderer;
 mod session;
+mod split;
 mod win_renderer;
 
 pub(crate) use launch::*;
@@ -23,6 +24,7 @@ pub(crate) use launcher::*;
 pub(crate) use overlay::*;
 pub(crate) use renderer::*;
 pub(crate) use session::*;
+pub(crate) use split::*;
 
 /// The name of app `app` on `host`: its entry in the PC's list, else its game in the PC's library.
 fn app_name_of(host: &hosts::Host, app: i32) -> Option<String> {
@@ -1041,11 +1043,23 @@ impl App {
     /// focus (`nightjar#429`). When one opens, held buttons and sticks are let go as when the
     /// window loses its focus. Keyboard, mouse and sound stay as they are.
     pub(super) fn follow_steam_overlay(&mut self) {
-        if self.pads.connected_count() != 0 {
+        // Split screen: the other side's controllers go with this one's.
+        let mut other = self
+            .split
+            .as_mut()
+            .and_then(split::SplitScreen::other_with_pads);
+        if self.pads.connected_count() != 0
+            || other
+                .as_ref()
+                .is_some_and(|(_, pads)| pads.connected_count() != 0)
+        {
             handheld::overlay::watch(self.window);
         }
         if !handheld::overlay::take_opened() {
             return;
+        }
+        if let Some((other, pads)) = other.as_mut() {
+            other.controllers_lost(pads);
         }
         if let Some((streaming, _)) = self.streaming.as_mut() {
             streaming.controllers_lost(&mut self.pads);

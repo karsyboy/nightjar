@@ -220,6 +220,11 @@ public final class ActionSheet extends BottomSheetDialog {
         back.setVisibility(handler != null ? android.view.View.VISIBLE : android.view.View.GONE);
     }
 
+    /** Back from a page shown with {@link #showActionPage}, as Back would; nothing on the first page. */
+    public void goBack() {
+        if (backHandler != null) backHandler.run();
+    }
+
     /** The game's cover beside a panel's title; null for none. */
     public void setCover(android.graphics.Bitmap art) {
         if (cover == null) return;

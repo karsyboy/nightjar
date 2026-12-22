@@ -67,6 +67,8 @@ impl App {
         session: nightjar_core::session::Session,
         facts: stream::Facts,
     ) {
+        // Split screen: the side playing beside this start steps aside for it.
+        self.split_park_for(&connecting.settings);
         // Drop the previous stream's handle first: on macOS its observers must be gone
         // before the new ones install, or the old tokens are overwritten and lost.
         drop(self.session_lock.take());
@@ -497,6 +499,7 @@ impl App {
         self.loop_times = LoopTimes::default();
         self.streaming = Some((streaming, TimerResolution::begin()));
         self.start_second_screen(&settings);
+        self.split_began();
     }
 
     /// Dual screen mode: a stream of a game, with a second monitor and a PC that keeps a second
@@ -624,7 +627,7 @@ impl App {
 
     /// Use the same choice for the Control Center's warning and the actual
     /// disconnect. An explicit CLI choice wins over this game's saved preference.
-    fn disconnect_quits(&self, streaming: &Streaming) -> bool {
+    pub(crate) fn disconnect_quits(&self, streaming: &Streaming) -> bool {
         let host = streaming.host_id;
         let app = streaming.app();
         let given = self
@@ -876,6 +879,8 @@ impl App {
         // only run again once the stream has ended.
         self.second_screen_step();
         self.follow_steam_overlay();
+        // Split screen: the other side runs on, and the keyboard's side presents.
+        self.split_step();
         let window = self.window;
         let renderer = self.renderer;
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -1211,6 +1216,16 @@ impl App {
         } else {
             streaming.wait()
         };
+        // Split screen: until either side's next picture.
+        let wait = match self
+            .split
+            .as_ref()
+            .filter(|s| s.both_play())
+            .and_then(SplitScreen::other)
+        {
+            Some(other) => split_wait(wait, other.wait()),
+            None => wait,
+        };
         let wait = match wait {
             stream::Wait::For(d) => {
                 let mut d = d;
@@ -1545,18 +1560,36 @@ impl App {
         // banner) BEFORE presentation so Linux KMS and video-only paths draw and display the
         // overlay plane even when performance stats, Control Center, and toasts are all off.
         streaming.set_interactive_hud_visible(
-            overlay.pc_keyboard.visible || overlay.radial_wheel.is_overlay_visible(),
+            overlay.pc_keyboard.visible
+                || overlay.radial_wheel.is_overlay_visible()
+                || overlay.split_selector.is_some(),
             overlay.agent_banner_visible(),
         );
-        let before_present = Instant::now();
         streaming.capture_wanted = screenshot || agent_capture;
+        // Split screen: the other side draws into its half of this frame (`stream::split`).
+        let mut split_other = split_views(self.split.as_mut(), streaming, renderer);
+        // Its controllers leave from the input filter while this frame waits to present, as the
+        // side that presents lends its own (`direct_motion`).
+        let split_loan = split_other.as_mut().map(|(other, pads)| {
+            let loan = other.direct_motion.lend(std::mem::take(*pads));
+            other.split_beside(window, true);
+            loan
+        });
+        let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
+            // On display planes the other side is on a plane of its own (`split_planes_peer`).
+            if let Some((other, _)) = split_other.as_mut()
+                && !s.kms_engaged()
+            {
+                split_draw_other(other, s, renderer);
+            }
             // The overlay draws into a display plane's own renderer while the planes show the
             // stream (`kms_scanout`): the gui's textures move to the renderer it draws with.
             released_textures |=
                 switch_overlay_target(gui_overlay, main_renderer, renderer, gui, overlay);
             // In a video-only frame on a PQ output the overlay's meshes write PQ themselves.
             gui.set_window_state(s.ui_state(renderer));
+            let other = split_other.as_ref().map(|(other, _)| &**other);
             if let Some(ref lent) = lent_pads {
                 shortcuts_changed = draw_overlay(
                     gui,
@@ -1566,10 +1599,12 @@ impl App {
                     overlay,
                     &mut lent.pads(),
                     shortcuts,
+                    other,
                 );
             } else {
-                shortcuts_changed =
-                    draw_overlay(gui, window, renderer, s, overlay, local_pads, shortcuts);
+                shortcuts_changed = draw_overlay(
+                    gui, window, renderer, s, overlay, local_pads, shortcuts, other,
+                );
             }
             gui.set_window_state(std::ptr::null_mut());
             // Complete screenshots and MCP frame captures ONLY from a readable composited video
@@ -1603,6 +1638,16 @@ impl App {
         });
         if screenshot || agent_capture {
             sdl::read_back_frames(main_renderer, false);
+        }
+        // The present that carried the other side's picture counts it, or keeps it for the next.
+        if let Some((other, pads)) = split_other {
+            other.split_beside(window, false);
+            if let Some(loan) = split_loan {
+                *pads = loan.take_back();
+            }
+            if let Some(flip) = streaming.split_last_flip() {
+                other.split_presented(flip);
+            }
         }
         let kms_engaged_now = streaming.kms_overlay_engaged();
         if agent_capture && !agent_capture_done {
@@ -1984,6 +2029,12 @@ impl App {
             return;
         }
         self.follow_steam_overlay();
+        // Split screen: the selector takes what moves the inputs, and the other side's
+        // controllers play there.
+        if self.split_selector_event(event) || self.split_route_event(event) {
+            self.split_release(event);
+            return;
+        }
         self.dispatch_stream_event_inner(event);
         // A click or wheel turn has gone out (or the menu took it): later motion may pass it.
         if let Some((s, _)) = self.streaming.as_ref() {

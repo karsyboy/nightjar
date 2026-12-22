@@ -1,0 +1,198 @@
+package com.limelight;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+
+import androidx.window.RequiresWindowSdkExtension;
+import androidx.window.WindowSdkExtensions;
+import androidx.window.embedding.DividerAttributes;
+import androidx.window.embedding.EmbeddingAspectRatio;
+import androidx.window.embedding.RuleController;
+import androidx.window.embedding.SplitAttributes;
+import androidx.window.embedding.SplitController;
+import androidx.window.embedding.SplitPairFilter;
+import androidx.window.embedding.SplitPairRule;
+import androidx.window.embedding.SplitRule;
+
+import java.util.Collections;
+
+/**
+ * One side's stream in split screen (see {@link SplitScreen}): the same activity as {@link Game}, in a
+ * process of its own because the streaming engines keep one stream's state per process. Both sides
+ * are one task, which activity embedding cuts in two: the first side starts the second beside it.
+ * Whichever side has the focus receives the keys and pads; it hands the other side's on to it
+ * ({@link SplitSide}).
+ */
+public abstract class GameSplitSide extends Game {
+    /** The second side's stream intent, on the first side's. */
+    static final String EXTRA_SECOND = "nightjar.split.second";
+    /**
+     * The side was made again in place to start a new stream (a reconnect, or taking the whole screen):
+     * a new start, not the restore of a stream whose process died.
+     */
+    static final String EXTRA_REMADE = "nightjar.split.remade";
+
+    /** Streams alive in this process; only the main thread touches it. */
+    private static int alive;
+
+    SplitSide split;
+    SplitSelector splitSelector;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        if (getIntent().getBooleanExtra(EXTRA_REMADE, false)) {
+            getIntent().removeExtra(EXTRA_REMADE);
+            savedInstanceState = null;
+        }
+        alive++;
+        setPairRule(this, SplitScreen.layout(getIntent()));
+        // Split screen started from the main process, past the PIN lock for both PCs; the unlock lives there.
+        com.limelight.pin.PinGate.followFirstScreen();
+        com.limelight.preferences.PreferenceConfiguration.pinProfileForProcess(
+                getIntent().getStringExtra(SplitScreen.EXTRA_PROFILE));
+        split = new SplitSide(this);
+        // The controllers count and announce only this side's pads, from their very start.
+        com.limelight.binding.input.ControllerHandler.setPadsOfThisProcess(split::ownsPad);
+        split.bind();
+        splitSelector = new SplitSelector(this);
+        super.onCreate(savedInstanceState);
+        Intent second = getIntent().getParcelableExtra(EXTRA_SECOND);
+        if (second != null) {
+            getIntent().removeExtra(EXTRA_SECOND);
+            startActivity(new Intent(second).setClass(this, GameSplitSecond.class));
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        splitSelector.dismiss();
+        super.onDestroy();
+        alive--;
+        split.release(isFinishing());
+        if (isFinishing()) {
+            GameSecondary.endProcessLater(() -> alive, connectionStopThread);
+        }
+    }
+
+    /** Made again in place: the stops on the way must not finish it (a root's finish ends the whole task). */
+    private boolean remaking;
+
+    /** Starts {@code next} in this side's place, without leaving the half or the task (see GameRecovery.handOff). */
+    void remake(Intent next) {
+        remaking = true;
+        setIntent(next.putExtra(EXTRA_REMADE, true));
+        recreate();
+    }
+
+    @Override
+    public void finish() {
+        if (!remaking) super.finish();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        return split.forward(event) || super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        return split.forward(event) || super.dispatchGenericMotionEvent(event);
+    }
+
+    // The stream view hands keys over before the window dispatches them (StreamView.onKeyPreIme): the
+    // other side's are handed on from here too.
+    @Override
+    public boolean handleKeyDown(KeyEvent event) {
+        return split.forward(event) || super.handleKeyDown(event);
+    }
+
+    @Override
+    public boolean handleKeyUp(KeyEvent event) {
+        return split.forward(event) || super.handleKeyUp(event);
+    }
+
+    /** A key the other side received for this one: played as the stream view plays its own. */
+    void playForwardedKey(KeyEvent event) {
+        boolean played = event.getAction() == KeyEvent.ACTION_DOWN ? super.handleKeyDown(event)
+                : event.getAction() == KeyEvent.ACTION_UP && super.handleKeyUp(event);
+        if (!played) super.dispatchKeyEvent(event);
+    }
+
+    /** A pad's or mouse's motion the other side received for this one. */
+    void playForwardedMotion(MotionEvent event) {
+        super.dispatchGenericMotionEvent(event);
+    }
+
+    /** The bitrate share moved: this side's bitrate changes live, as the stream menu's slider does. */
+    void splitShareChanged() {
+        if (prefConfig == null || !connected) return;
+        getIntent().putExtra(SplitScreen.EXTRA_SHARE, split.share());
+        int[] full = getIntent().getIntArrayExtra(SplitScreen.EXTRA_FULL_SIZE);
+        if (full == null) return;
+        int kbps = SplitScreen.sideStream(SplitScreen.layout(getIntent()), full[0], full[1], prefConfig.fps,
+                getIntent().getIntExtra(SplitScreen.EXTRA_BITRATE, 0), split.share(), split.side())[2];
+        adaptation.applyBitrateFromMenu(kbps);
+    }
+
+    /** Who plays where, the share or the selector changed. */
+    void splitStateChanged() {
+        if (splitSelector != null) splitSelector.refresh();
+    }
+
+    /** The split screen page of the stream menu. */
+    void showSplitMenu() {
+        splitSelector.showMenu();
+    }
+
+    /** The other side ended: this one reconnects across the whole screen, at the whole bitrate. */
+    void splitTakeWholeScreen() {
+        if (isFinishing() || isDestroyed()) return;
+        if (connected || connecting) streamRecovery.reconnectStream();
+    }
+
+    @RequiresWindowSdkExtension(version = 6)
+    private static void setDivider(SplitAttributes.Builder builder) {
+        builder.setDividerAttributes(new DividerAttributes.FixedDividerAttributes.Builder()
+                .setWidthDp(2).setColor(0xff000000).build());
+    }
+
+    /** Whether this device can show two activities of one task side by side. */
+    static boolean available(Context context) {
+        return SplitController.getInstance(context).getSplitSupportStatus()
+                == SplitController.SplitSupportStatus.SPLIT_AVAILABLE;
+    }
+
+    /**
+     * The rule that puts the two sides' activities next to each other: half each, along the layout's
+     * cut, with a thin fixed divider, on any window size. Neither side ends with the other: the one
+     * left takes the whole task. Each process keeps its own rules, so both sides set it.
+     */
+    static void setPairRule(Context context, SplitScreen.Layout layout) {
+        SplitAttributes.Builder builder = new SplitAttributes.Builder()
+                .setSplitType(SplitAttributes.SplitType.ratio(0.5f))
+                .setLayoutDirection(layout == SplitScreen.Layout.TOP_BOTTOM
+                        ? SplitAttributes.LayoutDirection.TOP_TO_BOTTOM
+                        : SplitAttributes.LayoutDirection.LEFT_TO_RIGHT);
+        // A drawn divider needs window extensions 6; before that the halves meet as the platform draws them.
+        if (WindowSdkExtensions.getInstance().getExtensionVersion() >= 6) setDivider(builder);
+        SplitAttributes attributes = builder.build();
+        SplitPairFilter filter = new SplitPairFilter(new ComponentName(context, GameSplitFirst.class),
+                new ComponentName(context, GameSplitSecond.class), null);
+        SplitPairRule rule = new SplitPairRule.Builder(Collections.singleton(filter))
+                .setDefaultSplitAttributes(attributes)
+                .setMinWidthDp(0)
+                .setMinHeightDp(0)
+                .setMinSmallestWidthDp(0)
+                .setMaxAspectRatioInPortrait(EmbeddingAspectRatio.ALWAYS_ALLOW)
+                .setMaxAspectRatioInLandscape(EmbeddingAspectRatio.ALWAYS_ALLOW)
+                .setFinishPrimaryWithSecondary(SplitRule.FinishBehavior.NEVER)
+                .setFinishSecondaryWithPrimary(SplitRule.FinishBehavior.NEVER)
+                .setClearTop(false)
+                .build();
+        RuleController.getInstance(context).setRules(Collections.singleton(rule));
+    }
+}

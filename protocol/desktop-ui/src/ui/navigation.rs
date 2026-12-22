@@ -611,6 +611,7 @@ impl Launcher {
                 | Screen::AllGames
                 | Screen::HostDetails(_)
                 | Screen::Files(_)
+                | Screen::SplitScreen
                 | Screen::Help => {
                     let root = self.root();
                     self.pop(root);
@@ -810,6 +811,7 @@ pub(super) fn page_area(screen: Screen) -> Id {
         Screen::About => Id::unique("about"),
         Screen::LatencyBenchmark => Id::unique("latency-benchmark"),
         Screen::HdrCalibration => Id::unique("hdr-calibration"),
+        Screen::SplitScreen => Id::unique("split-screen"),
         Screen::Settings
         | Screen::HostSettings(_)
         | Screen::AppSettings(_)

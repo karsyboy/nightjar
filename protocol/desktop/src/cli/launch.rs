@@ -205,6 +205,10 @@ pub struct CliLaunch {
     cancelled: bool,
     /// Why the start failed; the process then exits with an error.
     pub failed: Option<String>,
+    /// Split screen (`--split-host`): the second side's PC and game, found as this launch's are.
+    pub split_second: Option<Box<CliLaunch>>,
+    /// Split screen: this launch's PC and game, found, waiting for the second side's.
+    pub split_first: Option<(u64, i32)>,
 }
 
 impl CliLaunch {
@@ -216,8 +220,25 @@ impl CliLaunch {
             alias: h.record.alias.as_deref().filter(|a| !a.is_empty()),
             paired: h.record.server_certificate.is_some(),
         });
-        let host = find_host(entries, &launch.host)?;
-        Ok(Self::resolved(launch, host))
+        let host = find_host(entries.clone(), &launch.host)?;
+        let second = match &launch.split {
+            Some(split) => {
+                let second = Launch {
+                    host: split.host.clone(),
+                    app: Some(split.app.clone()),
+                    quit_on_exit: false,
+                    join: None,
+                    options: launch.options.clone(),
+                    split: None,
+                };
+                let id = find_host(entries, &second.host)?;
+                Some(Box::new(Self::resolved(second, id)))
+            }
+            None => None,
+        };
+        let mut cli = Self::resolved(launch, host);
+        cli.split_second = second;
+        Ok(cli)
     }
 
     pub(super) fn resolved(launch: Launch, host: u64) -> Self {
@@ -230,6 +251,8 @@ impl CliLaunch {
             started: Instant::now(),
             cancelled: false,
             failed: None,
+            split_second: None,
+            split_first: None,
         }
     }
 

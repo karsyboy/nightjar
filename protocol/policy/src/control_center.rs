@@ -186,6 +186,7 @@ pub fn module_of(tile: &str) -> Option<Module> {
         | "mouse_cursor"
         | "keyboard_keys" => Module::Controller,
         "guests" => Module::Guests,
+        "split_screen" => Module::Quick,
         // Quick Suspend: the host offers one of the two, as its game runs or waits paused.
         "suspend_game" | "resume_game" | "reconnect" | "end_host_session" | "end_session" => {
             Module::Power
@@ -699,7 +700,7 @@ mod tests {
                 ]
             );
             assert_eq!(quick.cards.len(), 5);
-            assert_eq!(quick.rows, ["help"]);
+            assert_eq!(quick.rows, ["split_screen", "help"]);
             assert_eq!(dock.hotkey(Hotkey::Lb), Some((Module::Quick, 3)));
         }
     }
