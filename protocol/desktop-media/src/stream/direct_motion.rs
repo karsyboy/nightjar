@@ -34,6 +34,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use nightjar_core::input::queue::{FAST_MOUSE_FLOOR, InputQueue};
 use nightjar_core::session::InputHandle;
+use nightjar_policy::controller::pad_shortcut::Combo;
 use sdl3_sys::everything::*;
 
 #[cfg(any(target_os = "linux", test))]
@@ -43,7 +44,9 @@ mod waits;
 use super::input::{KeyInput, key_input, mouse_button_code, send_wheel};
 use super::mouse_mode::PointerMap;
 use crate::gamepad::{Action, Gamepads};
-pub(super) use waits::{delay_ns, reads_input};
+pub(super) use waits::delay_ns;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+pub(super) use waits::reads_input;
 
 /// Marks a click or wheel event that motion waits behind until the main loop has sent it.
 const ORDERED: u32 = 0x4E4A_4D4F;
@@ -69,11 +72,18 @@ const ACTED: u32 = 0x4E4A_4100;
 /// Positions kept for automatic mouse mode between two passes of the main loop: more than any mouse
 /// moves in one present.
 const SENT_POSITIONS: usize = 256;
-const ACTIONS: [Action; 4] = [
+const ACTIONS: [Action; 4 + Combo::ALL.len()] = [
     Action::Quit,
     Action::Menu,
     Action::Mouse(false),
     Action::Mouse(true),
+    Action::Shortcut(Combo::X),
+    Action::Shortcut(Combo::B),
+    Action::Shortcut(Combo::A),
+    Action::Shortcut(Combo::Up),
+    Action::Shortcut(Combo::Down),
+    Action::Shortcut(Combo::Left),
+    Action::Shortcut(Combo::Right),
 ];
 /// How often controllers are read while the main loop waits in the present: 1 ms (1000 Hz) while
 /// the controller is actively producing input or held, relaxing to 4 ms (250 Hz) once idle for a second.

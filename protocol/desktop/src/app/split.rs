@@ -987,6 +987,8 @@ impl App {
         let window = self.window;
         if let Some((s, _)) = split.other.as_mut() {
             s.set_capture(window, false);
+            // The magnifier follows the side that presents (`StreamMagnifier::follow`).
+            s.set_lens(None);
             s.needs_redraw = true;
         }
         // The keyboard and mouse stay in the game where they were in one.

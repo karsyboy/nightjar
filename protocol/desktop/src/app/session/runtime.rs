@@ -215,6 +215,9 @@ impl App {
         if allowed {
             // SAFETY: union member read by event type.
             let b = unsafe { event.gbutton };
+            if b.down && self.pads.finishes_menu_chord(b.which, b.button) {
+                return true;
+            }
             if b.button < 32 {
                 let mask = split::menu_pads(self.split.as_ref(), &self.pads).menu_gate_mask();
                 match self.overlay.menu_gate.step(1 << b.button, b.down, mask) {

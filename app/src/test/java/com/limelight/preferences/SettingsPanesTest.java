@@ -2,6 +2,7 @@ package com.limelight.preferences;
 
 import android.app.Application;
 import android.preference.Preference;
+import android.preference.PreferenceManager;
 import android.view.KeyEvent;
 import android.view.View;
 import android.widget.ListView;
@@ -322,10 +323,25 @@ public class SettingsPanesTest {
             android.preference.PreferenceScreen results0 = ((StreamSettings.SettingsFragment) results).getPreferenceScreen();
             Preference result = firstLeaf(results0);
             assertNotNull(result);
+            // The slider has no row while the bitrate is automatic (SettingRules.bitrateShown): the switch leads to it.
+            assertEquals("the switch that is on", "search_result_" + StreamSettings.AUTOMATIC_BITRATE_KEY, result.getKey());
+            assertNull(results0.findPreference("search_result_seekbar_bitrate_kbps"));
             result.getOnPreferenceClickListener().onPreferenceClick(result);
             settle(screen);
-            assertEquals("simple", shownSection(screen));
+            assertEquals("video", shownSection(screen));
             assertEquals("", view.getQuery().toString());
+
+            PreferenceManager.getDefaultSharedPreferences(screen).edit()
+                    .putBoolean(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING, true).commit();
+            screen.showSection("audio");
+            settle(screen);
+            view.setQuery("bitrate", false);
+            settle(screen);
+            result = firstLeaf(((StreamSettings.SettingsFragment) screen.getFragmentManager()
+                    .findFragmentById(R.id.stream_settings)).getPreferenceScreen());
+            assertNotNull(result);
+            assertEquals("with a bitrate of one's own the setting of that name comes first",
+                    "search_result_seekbar_bitrate_kbps", result.getKey());
         } finally { controller.pause().stop().destroy(); }
     }
 
@@ -529,7 +545,7 @@ public class SettingsPanesTest {
             result.getOnPreferenceClickListener().onPreferenceClick(result);
             settle(screen);
             assertEquals("", view.getQuery().toString());
-            assertEquals("simple", shownSection(screen));
+            assertEquals("video", shownSection(screen));
             screen.getOnBackPressedDispatcher().onBackPressed();
             settle(screen);
             assertEquals("the query is back", "bitrate", view.getQuery().toString());

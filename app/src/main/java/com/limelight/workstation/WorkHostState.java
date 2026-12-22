@@ -1073,6 +1073,7 @@ public final class WorkHostState {
     public boolean supportsMultiApp() { return capabilities.multiApp; }
     public boolean supportsMicrophone() { return capabilities.microphone; }
     public boolean supportsDesktopPresentation() { return capabilities.desktopPresentation; }
+    public boolean supportsWindowEnd() { return capabilities.windowEnd; }
 
     public boolean securityKeyEnabled() {
         return supportsSecurityKeys() && grants.control
@@ -3625,7 +3626,7 @@ public final class WorkHostState {
     public void openTerminal() {
         if (!grants.terminal) {
             failLocal("terminal", text("ws_err_terminal_grant_required",
-                    "The terminal grant is required for the integrated terminal."));
+                    "“Integrated terminal” must be on for this device to use the terminal."));
             return;
         }
         final String attachment = attachmentToken;
@@ -3878,15 +3879,7 @@ public final class WorkHostState {
     }
 
     private static void deleteQuietly(@Nullable String path) {
-        if (path == null || path.isEmpty()) return;
-        try {
-            File file = new File(path);
-            if (file.isFile()) {
-                //noinspection ResultOfMethodCallIgnored
-                file.delete();
-            }
-        } catch (RuntimeException ignored) {
-        }
+        if (path != null && !path.isEmpty()) WorkFileStore.deleteQuietly(new File(path));
     }
 
     private void reportError(String action, NativeApiException error) {
