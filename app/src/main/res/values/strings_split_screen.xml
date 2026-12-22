@@ -35,5 +35,7 @@
     <string name="split_screen_who_plays_where">Who plays where</string>
     <string name="split_screen_selector_help">Select a controller, or the keyboard and mouse, to move it to the other side.</string>
     <string name="split_screen_keyboard_mouse">Keyboard and mouse</string>
+    <string name="split_screen_to_side_by_side">Switch to side by side</string>
+    <string name="split_screen_to_top_bottom">Switch to top and bottom</string>
     <string name="split_screen_end_side">End this side</string>
 </resources>

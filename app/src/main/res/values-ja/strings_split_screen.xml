@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">誰がどこでプレイするか</string>
     <string name="split_screen_selector_help">コントローラー、またはキーボードとマウスを選ぶと、反対側に移動します。</string>
     <string name="split_screen_keyboard_mouse">キーボードとマウス</string>
+    <string name="split_screen_to_side_by_side">左右に切り替え</string>
+    <string name="split_screen_to_top_bottom">上下に切り替え</string>
     <string name="split_screen_end_side">この側を終了</string>
 </resources>

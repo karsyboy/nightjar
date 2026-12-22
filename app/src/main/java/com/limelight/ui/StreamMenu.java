@@ -46,7 +46,7 @@ public final class StreamMenu {
         OVERLAY_OFF, OVERLAY_MICRO, OVERLAY_COMPACT, OVERLAY_STATISTICS, OVERLAY_DEBUG,
         OVERLAY_TOP_LEFT, OVERLAY_TOP_RIGHT, OVERLAY_BOTTOM_LEFT, OVERLAY_BOTTOM_RIGHT,
         OVERLAY_COPY, STREAM_DIAGNOSTICS, STREAM_HEALTH, LATENCY_TEST, PROBLEM_REPORT, SPLIT_SCREEN,
-        SPLIT_SELECTOR, SPLIT_END
+        SPLIT_SELECTOR, SPLIT_LAYOUT, SPLIT_END
     }
 
     public enum Section {
@@ -354,6 +354,8 @@ public final class StreamMenu {
         public int share;
         public java.util.function.IntFunction<String> shareText;
         public java.util.function.IntConsumer shareChange;
+        /** What cutting the screen the other way is called; 0 where this device cannot. */
+        public int layoutLabel;
     }
 
     /** Runs a chosen item. Items that close the menu run once it is gone. */
@@ -518,6 +520,7 @@ public final class StreamMenu {
             case PRIVACY_CURTAIN: return ControlCenterModel.CONTROLS_PC;
             case SPLIT_SCREEN:
             case SPLIT_SELECTOR:
+            case SPLIT_LAYOUT:
             case SPLIT_END: return ControlCenterModel.SPLIT;
             default: return null;
         }

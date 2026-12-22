@@ -2911,6 +2911,8 @@
 ["Press up or down on a controller to move it. Arrow keys move the keyboard and mouse.", "在手柄上按上或下即可移动该手柄。方向键移动键盘和鼠标。"]
 ["Play a second PC's game beside this one: this stream keeps its half.", "在这款游戏旁边玩第二台电脑的游戏：此串流保留它的一半。"]
 ["Who plays where", "谁在哪里玩"]
+["Switch to side by side", "切换为左右"]
+["Switch to top and bottom", "切换为上下"]
 ["End this side", "结束这一侧"]
 ["The other side could not start.", "无法开始另一侧。"]
 ["{} on {}", "{1} 上的 {0}"]

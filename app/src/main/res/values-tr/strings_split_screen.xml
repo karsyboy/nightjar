@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">Kim nerede oynuyor</string>
     <string name="split_screen_selector_help">Diğer tarafa taşımak için bir denetleyici ya da klavye ve fareyi seçin.</string>
     <string name="split_screen_keyboard_mouse">Klavye ve fare</string>
+    <string name="split_screen_to_side_by_side">Yan yana düzene geç</string>
+    <string name="split_screen_to_top_bottom">Üst ve alt düzene geç</string>
     <string name="split_screen_end_side">Bu tarafı sonlandır</string>
 </resources>

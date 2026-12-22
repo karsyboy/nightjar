@@ -119,6 +119,7 @@ final class SplitSide implements ServiceConnection {
         coordinator = new Messenger(service);
         Bundle hello = new Bundle();
         hello.putInt(SplitScreen.EXTRA_SHARE, share);
+        hello.putString(SplitScreen.EXTRA_LAYOUT, SplitScreen.layout(game.getIntent()).key);
         hello.putString(SplitScreen.EXTRA_PLACED, game.getIntent().getStringExtra(SplitScreen.EXTRA_PLACED));
         hello.putBoolean(SplitScreen.EXTRA_SELECTOR, game.getIntent().getBooleanExtra(SplitScreen.EXTRA_SELECTOR, false));
         hello.putString(SplitScreenService.KEY_GAMES, game.getIntent().getStringExtra(Game.EXTRA_APP_NAME));
@@ -163,6 +164,13 @@ final class SplitSide implements ServiceConnection {
     /** The first side's share of the bitrate, in percent; both sides change theirs at once. */
     void setShare(int percent) {
         send(SplitScreenService.MSG_SHARE, percent, null);
+    }
+
+    /** Cuts the screen the other way, on both sides. */
+    void setLayout(SplitScreen.Layout layout) {
+        Bundle data = new Bundle();
+        data.putString(SplitScreenService.KEY_LAYOUT, layout.key);
+        send(SplitScreenService.MSG_LAYOUT, side, data);
     }
 
     void setSelector(boolean open) {
@@ -273,6 +281,10 @@ final class SplitSide implements ServiceConnection {
         if (newShare != share) {
             share = newShare;
             if (!alone) game.splitShareChanged();
+        }
+        String layout = data.getString(SplitScreenService.KEY_LAYOUT);
+        if (layout != null && !alone && !layout.equals(SplitScreen.layout(game.getIntent()).key)) {
+            game.splitLayoutChanged(SplitScreen.Layout.from(layout));
         }
         selector = newSelector;
         String[] newGames = data.getStringArray(SplitScreenService.KEY_GAMES);

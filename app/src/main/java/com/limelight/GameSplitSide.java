@@ -16,13 +16,16 @@ import androidx.window.embedding.EmbeddingAspectRatio;
 import androidx.window.embedding.RuleController;
 import androidx.window.embedding.SplitAttributes;
 import androidx.window.embedding.SplitController;
+import androidx.window.embedding.SplitInfo;
 import androidx.window.embedding.SplitPairFilter;
 import androidx.window.embedding.SplitPairRule;
 import androidx.window.embedding.SplitRule;
+import androidx.window.java.embedding.SplitControllerCallbackAdapter;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 
 /**
  * One side's stream in split screen (see {@link SplitScreen}): the same activity as {@link Game}, in a
@@ -66,6 +69,10 @@ public abstract class GameSplitSide extends Game {
         splitSelector = new SplitSelector(this);
         splitStage = new SplitStage(this);
         super.onCreate(savedInstanceState);
+        if (split.side() == 0) {
+            halvesFollower = new SplitControllerCallbackAdapter(SplitController.getInstance(this));
+            halvesFollower.addSplitListener(this, Runnable::run, halvesChanged);
+        }
         Intent second = getIntent().getParcelableExtra(EXTRA_SECOND);
         if (second != null) {
             getIntent().removeExtra(EXTRA_SECOND);
@@ -76,6 +83,7 @@ public abstract class GameSplitSide extends Game {
     @Override
     protected void onDestroy() {
         splitSelector.dismiss();
+        if (halvesFollower != null) halvesFollower.removeSplitListener(halvesChanged);
         super.onDestroy();
         splitStage.release();
         alive--;
@@ -158,6 +166,31 @@ public abstract class GameSplitSide extends Game {
         adaptation.applyBitrateFromMenu(kbps);
     }
 
+    /** Whether the halves can be cut the other way while both play: before window extensions 3 they stay as they began. */
+    static boolean layoutChanges() {
+        return WindowSdkExtensions.getInstance().getExtensionVersion() >= 3;
+    }
+
+    /** The screen is cut the other way: this side takes its new half, and its stream reconnects at that size. */
+    void splitLayoutChanged(SplitScreen.Layout layout) {
+        getIntent().putExtra(SplitScreen.EXTRA_LAYOUT, layout.key);
+        setPairRule(this, layout);
+        // The first side's process put the two together, so it moves both.
+        if (halves != null && layoutChanges()) moveHalves(halves, layout);
+        if (connected || connecting) streamRecovery.reconnectStream();
+    }
+
+    /** The two halves as Android has them now, on the first side. */
+    private SplitInfo halves;
+    private SplitControllerCallbackAdapter halvesFollower;
+    private final androidx.core.util.Consumer<List<SplitInfo>> halvesChanged =
+            splits -> halves = splits.isEmpty() ? null : splits.get(splits.size() - 1);
+
+    @RequiresWindowSdkExtension(version = 3)
+    private void moveHalves(SplitInfo split, SplitScreen.Layout layout) {
+        SplitController.getInstance(this).updateSplitAttributes(split, attributes(layout));
+    }
+
     /** Who plays where, the share, a side's game or the selector changed. */
     void splitStateChanged() {
         if (splitSelector != null) splitSelector.refresh();
@@ -172,6 +205,8 @@ public abstract class GameSplitSide extends Game {
         options.share = split.share();
         options.shareText = splitSelector::shareText;
         options.shareChange = split::setShare;
+        options.layoutLabel = !layoutChanges() ? 0 : otherLayout() == SplitScreen.Layout.TOP_BOTTOM
+                ? R.string.split_screen_to_top_bottom : R.string.split_screen_to_side_by_side;
         return options;
     }
 
@@ -193,12 +228,14 @@ public abstract class GameSplitSide extends Game {
                 == SplitController.SplitSupportStatus.SPLIT_AVAILABLE;
     }
 
-    /**
-     * The rule that puts the two sides' activities next to each other: half each, along the layout's
-     * cut, with a thin fixed divider, on any window size. Neither side ends with the other: the one
-     * left takes the whole task. Each process keeps its own rules, so both sides set it.
-     */
-    static void setPairRule(Context context, SplitScreen.Layout layout) {
+    /** The layout's other way of cutting the screen. */
+    SplitScreen.Layout otherLayout() {
+        return SplitScreen.layout(getIntent()) == SplitScreen.Layout.TOP_BOTTOM ? SplitScreen.Layout.SIDE_BY_SIDE
+                : SplitScreen.Layout.TOP_BOTTOM;
+    }
+
+    /** Half each, along the layout's cut, with a thin fixed divider. */
+    private static SplitAttributes attributes(SplitScreen.Layout layout) {
         SplitAttributes.Builder builder = new SplitAttributes.Builder()
                 .setSplitType(SplitAttributes.SplitType.ratio(0.5f))
                 .setLayoutDirection(layout == SplitScreen.Layout.TOP_BOTTOM
@@ -206,7 +243,16 @@ public abstract class GameSplitSide extends Game {
                         : SplitAttributes.LayoutDirection.LEFT_TO_RIGHT);
         // A drawn divider needs window extensions 6; before that the halves meet as the platform draws them.
         if (WindowSdkExtensions.getInstance().getExtensionVersion() >= 6) setDivider(builder);
-        SplitAttributes attributes = builder.build();
+        return builder.build();
+    }
+
+    /**
+     * The rule that puts the two sides' activities next to each other: half each, along the layout's
+     * cut, with a thin fixed divider, on any window size. Neither side ends with the other: the one
+     * left takes the whole task. Each process keeps its own rules, so both sides set it.
+     */
+    static void setPairRule(Context context, SplitScreen.Layout layout) {
+        SplitAttributes attributes = attributes(layout);
         SplitPairFilter filter = new SplitPairFilter(new ComponentName(context, GameSplitFirst.class),
                 new ComponentName(context, GameSplitSecond.class), null);
         SplitPairRule rule = new SplitPairRule.Builder(Collections.singleton(filter))

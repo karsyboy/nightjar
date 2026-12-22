@@ -182,7 +182,8 @@ impl App {
             self.overlay.split_add = None;
             return;
         };
-        let offered = s.menu_visible
+        let offered = ui::split_screen::OFFERED
+            && s.menu_visible
             && s.facts.role == nightjar_core::http::AppRole::Stream
             && !s.mic_only()
             && !second_screen::this_process();
@@ -548,6 +549,11 @@ impl App {
         if first_start {
             self.split_follow_pads();
             self.set_split_selector(true);
+        } else if self.split.as_ref().is_some_and(|s| s.selector) {
+            // The side that just came back knows nothing of the selector, which has every key and
+            // controller while it is up: told nothing, it would send them to its PC.
+            self.split_follow_pads();
+            self.split_hold_inputs(true);
         } else {
             self.split_place_inputs();
         }
@@ -1109,6 +1115,27 @@ impl App {
         self.split_move_pad(pad, side);
     }
 
+    /// Cuts the screen the other way while both sides play. This side reconnects in its new half as
+    /// the other plays on, and the other after it (`split_began`), whose picture fits its new half
+    /// until then.
+    fn set_split_layout(&mut self, layout: policy::Layout) {
+        let Some(split) = self.split.as_mut().filter(|s| s.both_play()) else {
+            return;
+        };
+        if split.setup.layout == layout {
+            return;
+        }
+        eprintln!("nightjar: split screen: the layout is {} now", layout.key());
+        split.setup.layout = layout;
+        let ((width, height), kbps) = (split.side_size(), split.side_kbps(split.current));
+        if let Some(other) = split.other_mut() {
+            other.needs_redraw = true;
+        }
+        if let Some((s, _)) = self.streaming.as_mut() {
+            s.take_split_size(width, height, kbps);
+        }
+    }
+
     /// The bitrate share slider moved: each side asks its PC for its new share.
     pub(crate) fn set_split_share(&mut self, share: u8) {
         let Some(split) = self.split.as_mut() else {
@@ -1222,9 +1249,22 @@ impl App {
         })
     }
 
+    /// The selector takes every key and controller: nothing reaches either PC while it is up.
+    fn split_hold_inputs(&mut self, held: bool) {
+        let window = self.window;
+        if let Some((other, _)) = self.split.as_mut().and_then(|s| s.other.as_mut()) {
+            other.set_split_input_held(held);
+        }
+        if let Some((s, _)) = self.streaming.as_mut() {
+            s.set_split_input_held(held);
+            // The pointer is free to click Done while the selector is up.
+            s.set_capture(window, !held);
+            s.needs_redraw = true;
+        }
+    }
+
     /// Opens or closes the screen selector; the streams run on either way.
     pub(crate) fn set_split_selector(&mut self, open: bool) {
-        let window = self.window;
         let Some(split) = self.split.as_mut() else {
             return;
         };
@@ -1237,16 +1277,7 @@ impl App {
             "nightjar: split screen: the screen selector {}",
             if open { "opens" } else { "closes" }
         );
-        // The selector takes every key and controller: nothing reaches either PC while it is up.
-        if let Some((other, _)) = split.other.as_mut() {
-            other.set_split_input_held(open);
-        }
-        if let Some((s, _)) = self.streaming.as_mut() {
-            s.set_split_input_held(open);
-            // The pointer is free to click Done while the selector is up.
-            s.set_capture(window, !open);
-            s.needs_redraw = true;
-        }
+        self.split_hold_inputs(open);
         if !open {
             self.split_place_inputs();
         }
@@ -1285,6 +1316,14 @@ impl App {
                 self.set_split_selector(true);
             }
             CardAction::Share(share) => self.set_split_share(share),
+            CardAction::Layout(layout) => {
+                if let Some((s, _)) = self.streaming.as_mut()
+                    && s.menu_visible
+                {
+                    s.toggle_menu(window, &mut self.pads);
+                }
+                self.set_split_layout(layout);
+            }
             // Only offered on a stream that is not split (`split_add_step`).
             CardAction::Add { .. } => {}
             CardAction::EndSide(side) => {

@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">谁在哪里玩</string>
     <string name="split_screen_selector_help">选择一个控制器，或键盘和鼠标，即可将它移到另一侧。</string>
     <string name="split_screen_keyboard_mouse">键盘和鼠标</string>
+    <string name="split_screen_to_side_by_side">切换为左右</string>
+    <string name="split_screen_to_top_bottom">切换为上下</string>
     <string name="split_screen_end_side">结束这一侧</string>
 </resources>

@@ -197,7 +197,7 @@ pub fn log_slider<N: egui::emath::Numeric>(
 }
 
 /// [`slider`] without the typed field: the rail alone, `width` wide, for a row that shows the value in
-/// its own words and draws its own focus ring. A controller has one thing to land on, and nothing asks
+/// its own words. `ringed`: the thumb shows the focus; a row that shows it whole passes false. A controller has one thing to land on, and nothing asks
 /// for a number.
 pub fn bare_slider<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
@@ -206,6 +206,7 @@ pub fn bare_slider<N: egui::emath::Numeric>(
     range: std::ops::RangeInclusive<N>,
     step: f64,
     width: f32,
+    ringed: bool,
 ) -> egui::Response {
     use crate::ui::design_tokens as t;
     let (low, high) = (range.start().to_f64(), range.end().to_f64());
@@ -214,7 +215,7 @@ pub fn bare_slider<N: egui::emath::Numeric>(
     let mut response = ui.interact(rect, id, egui::Sense::click_and_drag());
     let before = value.to_f64();
     let mut now = before;
-    if response.has_focus() {
+    if response.has_focus() && !crate::ui::numpad::is_open(ui.ctx()) {
         // Left and right are the slider's while it has the focus.
         let filter = egui::EventFilter {
             horizontal_arrows: true,
@@ -243,12 +244,12 @@ pub fn bare_slider<N: egui::emath::Numeric>(
         response.mark_changed();
     }
     response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), value.to_f64(), ""));
-    paint_bar(
-        ui,
-        rect,
-        reach,
-        rail_position(value.to_f64(), low, high, false),
-    );
+    let along = rail_position(value.to_f64(), low, high, false);
+    let thumb = paint_bar(ui, rect, reach, along);
+    if ringed && response.has_focus() {
+        let spot = egui::Rect::from_center_size(thumb, egui::Vec2::splat(t::SIZE_SLIDER_THUMB));
+        crate::ui::focus_ring_around(ui, spot, (t::SIZE_SLIDER_THUMB / 2.0) as u8);
+    }
     response
 }
 

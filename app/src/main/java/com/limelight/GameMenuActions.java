@@ -600,6 +600,7 @@ final class GameMenuActions {
             case SCREENSHOT: action = this::captureStreamScreenshot; break;
             case SPLIT_SCREEN: action = this::showSplitScreen; break;
             case SPLIT_SELECTOR: action = () -> { if (splitSide() != null) splitSide().split.setSelector(true); }; break;
+            case SPLIT_LAYOUT: action = () -> { if (splitSide() != null) splitSide().split.setLayout(splitSide().otherLayout()); }; break;
             case SPLIT_END: action = this::leaveStream; break;
             case KEEP_PLAYING: action = game.lifecycle::keepPlayingDuringCall; break;
             case SUSPEND_GAME:

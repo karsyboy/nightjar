@@ -470,6 +470,10 @@ final class StreamMenuModulePage {
             shown.setText(split.shareText.apply(share));
             split.shareChange.accept(share);
         });
+        if (split.layoutLabel != 0) {
+            splitRow(StreamMenuCatalog.action(Section.HOST, Item.SPLIT_LAYOUT, split.layoutLabel, R.drawable.ic_split_screen),
+                    view.addAction(view.addRowGroup(), R.drawable.ic_split_screen, activity.getString(split.layoutLabel)));
+        }
         splitRow(StreamMenuCatalog.action(Section.HOST, Item.SPLIT_END, R.string.split_screen_end_side, R.drawable.ic_stop),
                 view.addDestructiveAction(R.drawable.ic_stop, activity.getString(R.string.split_screen_end_side)));
     }

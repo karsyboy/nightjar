@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">Qui joue où</string>
     <string name="split_screen_selector_help">Sélectionnez une manette, ou le clavier et la souris, pour la passer de l’autre côté.</string>
     <string name="split_screen_keyboard_mouse">Clavier et souris</string>
+    <string name="split_screen_to_side_by_side">Passer en côte à côte</string>
+    <string name="split_screen_to_top_bottom">Passer en haut et bas</string>
     <string name="split_screen_end_side">Arrêter ce côté</string>
 </resources>

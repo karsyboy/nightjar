@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">누가 어디서 플레이하는지</string>
     <string name="split_screen_selector_help">컨트롤러나 키보드와 마우스를 선택하면 반대쪽으로 옮겨집니다.</string>
     <string name="split_screen_keyboard_mouse">키보드와 마우스</string>
+    <string name="split_screen_to_side_by_side">좌우로 전환</string>
+    <string name="split_screen_to_top_bottom">위아래로 전환</string>
     <string name="split_screen_end_side">이쪽 끝내기</string>
 </resources>
