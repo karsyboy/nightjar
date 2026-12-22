@@ -90,6 +90,11 @@ impl SplitScreen {
         Some((other, &mut self.other_pads))
     }
 
+    /// A side's game is being started, for the first time or beside the other.
+    pub(crate) fn is_starting(&self) -> bool {
+        self.starting.is_some()
+    }
+
     /// The other side's controllers, while they drive the Control Center that shows this side.
     fn driving_pads(&self) -> Option<&Gamepads> {
         (self.both_play() && self.panel == Some(self.current.other())).then_some(&self.other_pads)

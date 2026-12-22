@@ -72,6 +72,17 @@ pub fn resume_refusal(join: bool, code: i32, message: &str) -> Option<ResumeRefu
     }
 }
 
+/// Whether a PC's refusal of a `/resume` says that nothing runs to resume. A start that resumed only
+/// because the PC still named the game launches it instead: it closed just now, or is closing.
+pub fn nothing_to_resume(code: i32, message: &str) -> bool {
+    match code {
+        503 => message.to_ascii_lowercase().contains("resume"),
+        // Pyroshine, whose session ended or is on its way out.
+        400 => message.trim() == "Failed to update session keys",
+        _ => false,
+    }
+}
+
 pub(crate) fn traced(args: &Value) -> Result<Box<dyn Subject>, String> {
     if !args.is_null() {
         return Err("static policy: new must be null".into());

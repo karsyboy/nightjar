@@ -1434,6 +1434,8 @@ impl App {
             display_id: self.launcher.current_display_id.clone(),
             display_name: self.launcher.current_display_name.clone(),
             bitrate_before_manual: None,
+            start_or_resume: kind == LaunchKind::Stream
+                && self.split.as_ref().is_some_and(|s| s.is_starting()),
             resume_bitrate_kbps: None,
             resume_quality: None,
         };

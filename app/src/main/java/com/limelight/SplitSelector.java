@@ -1,15 +1,22 @@
 package com.limelight;
 
+import android.widget.LinearLayout;
+
 import com.limelight.ui.ActionSheet;
+import com.limelight.ui.MenuRow;
 
 /**
- * A split screen side's screen selector (see {@link SplitScreen}), shown on both sides at once while it is
- * open: where each controller and the keyboard and mouse are moved to a side. The Control Center's split
- * screen tab opens it. Main thread only.
+ * Split screen's selector (see {@link SplitScreen}): where each controller and the keyboard and mouse are moved to
+ * a side. There is one, over the whole screen; the first side shows it, whichever side asked for it. The Control
+ * Center's split screen tab opens it. Main thread only.
  */
 final class SplitSelector {
     private final GameSplitSide game;
     private ActionSheet selector;
+    /** It waits for the screen it stands on. */
+    private boolean asked;
+    /** The input last moved here. */
+    private String moved;
 
     SplitSelector(GameSplitSide game) {
         this.game = game;
@@ -29,24 +36,34 @@ final class SplitSelector {
 
     /** Opens, fills or closes the selector as the coordinator says. */
     void refresh() {
-        boolean open = game.split.selectorOpen() && !game.split.alone();
+        boolean open = game.split.selectorOpen() && game.split.side() == 0 && game.split.hasPeer();
         if (!open) {
             if (selector != null) {
                 ActionSheet closing = selector;
                 selector = null;
                 closing.dismiss();
+                game.splitStage.leaveIfUnused();
             }
             return;
         }
         if (game.isFinishing() || game.isDestroyed()) return;
+        if (selector == null && !game.splitStage.ready()) {
+            if (!asked) game.splitStage.with(() -> {
+                asked = false;
+                refresh();
+            });
+            asked = true;
+            return;
+        }
         if (selector == null) {
             selector = new ActionSheet(game, game.getString(R.string.split_screen_who_plays_where), true);
             selector.subtitle().setSingleLine(false);
             selector.setOnClosed(() -> {
-                // Closed here (Back, a tap outside): closed on both sides.
+                // Closed here (Back, a tap outside), not by the coordinator.
                 if (selector != null) {
                     selector = null;
                     game.split.setSelector(false);
+                    game.splitStage.leaveIfUnused();
                 }
             });
             fillSelector();
@@ -59,19 +76,32 @@ final class SplitSelector {
     private void fillSelector() {
         selector.clearActions();
         selector.setSubtitle(game.getString(R.string.split_screen_selector_help));
-        addInput(R.drawable.ic_keyboard, game.getString(R.string.split_screen_keyboard_mouse), "keyboard_mouse");
+        LinearLayout inputs = selector.addRowGroup();
+        MenuRow first = addInput(inputs, game.getString(R.string.split_screen_keyboard_mouse), "keyboard_mouse");
         for (Object[] pad : game.split.pads()) {
-            addInput(R.drawable.ic_gamepad, (String) pad[1], "pad:" + pad[0]);
+            MenuRow row = addInput(inputs, (String) pad[1], "pad:" + pad[0]);
+            // The one just moved keeps the focus as the list is made again.
+            if (("pad:" + pad[0]).equals(moved)) first = row;
         }
+        selector.setFirstAction(first);
         selector.addFooterAction(R.drawable.ic_check, game.getString(R.string.pad_edit_done), false)
                 .setOnClickListener(v -> game.split.setSelector(false));
+        if (selector.isShowing()) selector.focusFirstAction();
     }
 
-    private void addInput(int icon, String name, String input) {
+    private MenuRow addInput(LinearLayout group, String name, String input) {
         int at = game.split.sideOf(input);
         int side = at == SplitSide.ANY ? 0 : at;
-        selector.addAction(icon, name, sideName(side))
-                .setOnClickListener(v -> game.split.place(input, 1 - side));
+        MenuRow row = selector.addStatusRow(group, name, sideName(side));
+        row.setOnClickListener(v -> {
+            moved = input;
+            game.split.place(input, 1 - side);
+        });
+        return row;
+    }
+
+    boolean showing() {
+        return selector != null;
     }
 
     String shareText(int share) {

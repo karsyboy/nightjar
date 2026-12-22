@@ -3,6 +3,8 @@ package com.limelight;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
@@ -131,6 +133,26 @@ public class SplitScreenTest {
         assertEquals(0, driver);
         assertEquals("shown on the other side, it keeps its driver", 0, SplitScreen.panelDriver(driver, 1));
         assertEquals(SplitScreenService.NO_SIDE, SplitScreen.panelDriver(driver, SplitScreenService.NO_SIDE));
+    }
+
+    /** A stream whose dialogs stand on another window, as a split screen side's do. */
+    public static class OverBoth extends android.app.Activity implements com.limelight.ui.StreamWindow {
+        android.os.IBinder token;
+
+        @Override public boolean usesFullDisplayForVideo() { return true; }
+        @Override public boolean isWindowedStream() { return false; }
+        @Override public android.os.IBinder dialogToken() { return token; }
+    }
+
+    @Test
+    public void aSidesDialogsStandOnTheScreenOverBothSides() {
+        OverBoth side = org.robolectric.Robolectric.buildActivity(OverBoth.class).setup().get();
+        android.app.Dialog dialog = new android.app.Dialog(side);
+        com.limelight.ui.StreamWindow.stand(dialog.getWindow(), side);
+        assertNull("without one, in its own half", dialog.getWindow().getAttributes().token);
+        side.token = new android.os.Binder();
+        com.limelight.ui.StreamWindow.stand(dialog.getWindow(), side);
+        assertSame(side.token, dialog.getWindow().getAttributes().token);
     }
 
     @Test

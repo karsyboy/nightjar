@@ -446,6 +446,34 @@
             android:theme="@style/StreamTheme"
             android:preferMinimalPostProcessing="true" />
 
+        <!-- What stands over both sides of a split screen, one for each side's process (SplitOverlay). -->
+        <activity
+            android:name=".SplitOverlayFirst"
+            android:process=":split1"
+            android:exported="false"
+            android:taskAffinity="com.butterpollo.client.split"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:resizeableActivity="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/SplitOverlayTheme" />
+        <activity
+            android:name=".SplitOverlaySecond"
+            android:process=":split2"
+            android:exported="false"
+            android:taskAffinity="com.butterpollo.client.split"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:resizeableActivity="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/SplitOverlayTheme" />
+
+        <!-- Keeps the first split screen side's process while the second plays (SplitKeeper). -->
+        <service
+            android:name=".SplitKeeper"
+            android:process=":split1"
+            android:exported="false" />
+
         <!-- Split screen's coordinator, in the main process: both sides' processes bind it (SplitScreenService). -->
         <service
             android:name=".SplitScreenService"

@@ -77,6 +77,15 @@ final class GameMenuActions {
             streamMenuTerminal = terminal;
             return;
         }
+        // On a split screen side it stands over the whole screen. One that says how the stream ended stays in its half.
+        if (!terminal && splitSide() != null && !splitSide().splitStage.ready()) {
+            // Callers reach for its buttons right after this.
+            dialog.create();
+            splitSide().splitStage.with(() -> {
+                if (game.foreground && game.connected) showStreamDialog(dialog, false, onDismiss);
+            });
+            return;
+        }
         game.keyboardInput.hidePcKeyboard();
         game.keyboardInput.hideKeyboardOverlay();
         game.radialWheel.dismiss(true);
@@ -113,6 +122,8 @@ final class GameMenuActions {
             if (!wasCurrent) {
                 return;
             }
+            // The stream has the focus again before it runs what was chosen.
+            if (splitSide() != null) splitSide().splitStage.leaveIfUnused();
             Runnable action = game.streamMenuAction;
             boolean plays = game.foreground && game.connected && !game.isFinishing();
             // What the choice opens is part of the same visit to the menu: its driver stays until that closed too.
@@ -297,6 +308,10 @@ final class GameMenuActions {
             return;
         }
         if (!game.foreground || !game.connected || game.streamMenu != null) {
+            return;
+        }
+        if (splitSide() != null && !splitSide().splitStage.ready()) {
+            if (!splitSide().splitStage.opening()) splitSide().splitStage.with(() -> showStreamMenu(byController));
             return;
         }
         game.restoreInputAfterMenu = game.grabbedInput;
