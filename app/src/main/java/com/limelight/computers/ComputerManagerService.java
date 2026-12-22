@@ -203,6 +203,9 @@ public class ComputerManagerService extends Service {
         return idManager;
     }
 
+    /** What each PC's last poll said about being away, by UUID. */
+    private final ConcurrentHashMap<String, Away.Polled> polledAway = new ConcurrentHashMap<>();
+
     @VisibleForTesting
     boolean pollComputer(ComputerDetails details) {
         long handle = awaitHostManagerHandle();
@@ -280,8 +283,8 @@ public class ComputerManagerService extends Service {
             if (handle != 0) NightjarHostsJni.hostManagerWaitForPollingStopped(handle);
         }
 
-        public boolean addComputerBlocking(ComputerDetails fakeDetails) throws InterruptedException {
-            return ComputerManagerService.this.addComputerBlocking(fakeDetails);
+        public LinkAdd addTypedComputer(ComputerDetails fakeDetails) throws InterruptedException {
+            return ComputerManagerService.this.addTypedComputer(fakeDetails);
         }
 
         public LinkAdd addComputerForLink(ComputerDetails fakeDetails, PairingLink link) throws InterruptedException {
@@ -304,19 +307,23 @@ public class ComputerManagerService extends Service {
             ComputerManagerService.this.renameComputer(uuid, alias);
         }
 
-        public void pinAddress(String uuid, ComputerDetails.AddressTuple address) {
-            ComputerManagerService.this.pinAddress(uuid, address);
+        public boolean pinAddress(String uuid, ComputerDetails.AddressTuple address) {
+            return ComputerManagerService.this.pinAddress(uuid, address);
         }
 
         public void forgetCertificate(String uuid) {
             ComputerManagerService.this.forgetCertificate(uuid);
         }
 
-        public void setServerCertificate(String uuid, byte[] certDer) {
+        String pairingSelection(ComputerDetails pc) {
+            return detailsToDto(pc, null).put("server_id", pc.serverId())
+                    .put("active", fromTuple(pc.activeAddress)).toString();
+        }
+
+        boolean savePairing(String selection, byte[] certDer) {
             long handle = awaitHostManagerHandle();
-            if (handle != 0 && uuid != null) {
-                NightjarHostsJni.hostManagerSetServerCertificate(handle, uuid, certDer);
-            }
+            return handle != 0 && selection != null && certDer != null
+                    && NightjarHostsJni.hostManagerSavePairing(handle, selection, certDer);
         }
 
         public long hostManagerHandle() { return awaitHostManagerHandle(); }
@@ -383,7 +390,9 @@ public class ComputerManagerService extends Service {
                     return null;
                 }
             }
-            return getComputer(uuid);
+            ComputerDetails polled = getComputer(uuid);
+            if (polled != null) noteAway(polled);
+            return polled;
         }
 
         public void invalidateStateForComputer(String uuid) {
@@ -470,10 +479,21 @@ public class ComputerManagerService extends Service {
     public enum LinkAdd { ADDED, UNREACHABLE, CERTIFICATE_MISMATCH }
 
     public LinkAdd addComputerForLink(ComputerDetails fakeDetails, PairingLink link) throws InterruptedException {
+        return link == null ? LinkAdd.UNREACHABLE : add(fakeDetails, link.certSha256());
+    }
+
+    /** Adds the address somebody typed. A mismatch means that a saved PC cannot be matched with what answered. */
+    public LinkAdd addTypedComputer(ComputerDetails fakeDetails) throws InterruptedException {
+        LinkAdd added = add(fakeDetails, new byte[0]);
+        return added == LinkAdd.ADDED && fakeDetails.state != ComputerDetails.State.ONLINE
+                ? LinkAdd.UNREACHABLE : added;
+    }
+
+    private LinkAdd add(ComputerDetails fakeDetails, byte[] linkCertSha256) throws InterruptedException {
         long handle = awaitHostManagerHandleInterruptibly();
-        if (handle == 0 || fakeDetails == null || link == null) return LinkAdd.UNREACHABLE;
+        if (handle == 0 || fakeDetails == null) return LinkAdd.UNREACHABLE;
         String raw = NightjarHostsJni.hostManagerAddComputerForLink(
-                handle, detailsToDto(fakeDetails, null).toString(), link.certSha256());
+                handle, detailsToDto(fakeDetails, null).toString(), linkCertSha256);
         if (Thread.interrupted()) throw new InterruptedException();
         if (raw == null || raw.isEmpty()) return LinkAdd.UNREACHABLE;
         try {
@@ -489,13 +509,10 @@ public class ComputerManagerService extends Service {
         }
     }
 
-    public void pinAddress(String uuid, ComputerDetails.AddressTuple address) {
-        if (getBaseContext() != null) PinnedAddresses.set(this, uuid, address);
+    public boolean pinAddress(String uuid, ComputerDetails.AddressTuple address) {
         long handle = awaitHostManagerHandle();
-        if (handle != 0 && uuid != null) {
-            NightjarHostsJni.hostManagerPinAddress(
-                    handle, uuid, address != null ? address.address : "", address != null ? address.port : 0);
-        }
+        return handle != 0 && uuid != null && NightjarHostsJni.hostManagerPinAddress(
+                handle, uuid, address != null ? address.address : "", address != null ? address.port : 0);
     }
 
     public void forgetCertificate(String uuid) {
@@ -636,7 +653,13 @@ public class ComputerManagerService extends Service {
                     applyNetworkChange(false, atMs);
                 }
             };
-            connMgr.registerDefaultNetworkCallback(networkCallback);
+            try {
+                connMgr.registerDefaultNetworkCallback(networkCallback);
+            } catch (RuntimeException e) {
+                // Some devices refuse it (WorkManager guards the same call for them): the PCs are still polled.
+                LimeLog.warning("PC list: could not follow network changes: " + e);
+                networkCallback = null;
+            }
         }
     }
 
@@ -834,6 +857,7 @@ public class ComputerManagerService extends Service {
                 Json.Obj snap = Json.parseObject(raw);
                 ComputerDetails details = snapshotToDetails(snap);
                 if (details == null) continue;
+                noteAway(details);
                 RedactedLog.addComputerSecrets(details);
                 if (details.uuid != null && details.caps != null) HostCapabilityCache.save(this, details.uuid, details.caps);
                 if (snap.optBoolean("needs_vpn_stun", false) && details.uuid != null) {
@@ -987,7 +1011,10 @@ public class ComputerManagerService extends Service {
 
     private void applySnapshot(ComputerDetails target, Json.Obj snap, boolean applyReachState) {
         String uid = optNull(snap, "uuid");
-        if (uid != null && !uid.isEmpty()) target.uuid = uid;
+        if (uid != null && !uid.isEmpty()) {
+            target.uuid = uid;
+            target.serverId = optNull(snap, "server_id");
+        }
         String name = optNull(snap, "name");
         if (name != null && !name.isEmpty()) target.name = name;
         target.alias = optNull(snap, "alias");
@@ -1032,6 +1059,20 @@ public class ComputerManagerService extends Service {
             } catch (IllegalArgumentException ignored) {
             }
         }
+        target.internetKey = snap.optBoolean("internet_key", false);
+        target.ownWay = snap.optBoolean("own_way", false);
+        // As last polled: a snapshot is also read on the main thread, where the network interfaces are not.
+        Away.Polled away = !applyReachState || target.uuid == null || target.state != ComputerDetails.State.OFFLINE
+                ? null : polledAway.get(target.uuid);
+        (away != null ? away : Away.Polled.NOTHING).noteOn(target);
+    }
+
+    /** Works out what a PC just polled says about being away. Reads the network interfaces: call it off the main thread. */
+    private void noteAway(ComputerDetails polled) {
+        if (polled.uuid == null) return;
+        Away.Polled away = Away.polled(this, polled);
+        polledAway.put(polled.uuid, away);
+        away.noteOn(polled);
     }
 
     private static Json.Obj detailsToDto(ComputerDetails d, String internetPlay) {

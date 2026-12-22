@@ -11,6 +11,13 @@ use nightjar_policy::stream_menu::{Cell, Hotkey};
 
 use super::*;
 
+/// Reconnect, on Power and under a problem a reconnect solves.
+fn reconnect_row(ui: &mut egui::Ui, s: &mut Streaming) {
+    if menu_style::action(ui, glyphs::Icon::Reconnect, tr("Reconnect"), None).clicked() {
+        s.exit = Some(Exit::Reconnect);
+    }
+}
+
 /// What a page needs of the app while it draws, and what it asks for.
 pub(super) struct Host<'a> {
     pub(super) ctx: &'a egui::Context,
@@ -246,6 +253,9 @@ impl Host<'_> {
             cards::notice_row(ui, notice);
             ui.add_space(cards::GAP);
         }
+        if on_module && tab == DrawerTab::Quick {
+            self.problems(ui);
+        }
         let choice = Controls {
             platform: self.s.facts.host_platform,
             shortcuts: self.shortcuts,
@@ -275,6 +285,39 @@ impl Host<'_> {
         }
         if on_module {
             self.tab_page(ui, dock, tab);
+        }
+    }
+
+    /// What this device and the PC say is wrong with the stream right now, each in a line, with
+    /// Reconnect under them where a reconnect helps. A line goes with its cause: this device's at
+    /// once, the PC's with its next answer.
+    fn problems(&mut self, ui: &mut egui::Ui) {
+        use nightjar_desktop_ui::ui::doctor_card::copy;
+        for text in self.s.problems_here(self.pads) {
+            cards::notice_row(ui, &text);
+            ui.add_space(cards::GAP);
+        }
+        if self.s.controllers_off_here(self.pads).is_some() {
+            let words = tr("Turn on controllers for this stream");
+            if menu_style::action(ui, glyphs::Icon::Controller, words, None).clicked() {
+                self.s.turn_on_controllers(self.pads);
+            }
+            ui.add_space(cards::GAP);
+        }
+        let problems = self.s.pc_problems(self.pads);
+        // A still picture draws no frames of its own: the page asks for the next look.
+        ui.ctx()
+            .request_repaint_after(stream::doctor_v2::PROBLEMS_EVERY);
+        for text in problems
+            .iter()
+            .filter_map(|&problem| copy::problem(problem))
+        {
+            cards::notice_row(ui, text);
+            ui.add_space(cards::GAP);
+        }
+        if nightjar_policy::stream_problems::reconnect_helps(&problems) {
+            reconnect_row(ui, self.s);
+            ui.add_space(cards::GAP);
         }
     }
 
@@ -445,6 +488,16 @@ impl Host<'_> {
             }
             ui.add_space(cards::GAP);
         }
+        // Which controller is which player. A guest's number is the PC's to give.
+        if tab == DrawerTab::ControlsPc && !self.s.plan.join && self.s.sends_controllers() {
+            let players = self.pads.player_lines();
+            for line in &players {
+                menu_style::note(ui, line);
+            }
+            if !players.is_empty() {
+                ui.add_space(cards::GAP);
+            }
+        }
         if tab == DrawerTab::ControlsPc
             && self.s.facts.role == nightjar_core::http::AppRole::Stream
             && self
@@ -548,6 +601,26 @@ impl Host<'_> {
                     bitrate_slider_bar_for(ui, &mut rates.menu_kbps, ceiling, !busy && !locked);
             }
         });
+        // The row stays once pressed and says what it did, so the focus keeps its place.
+        if let Some(kept) = s.start_bitrate() {
+            let label = match kept {
+                stream::StartBitrate::Offered => {
+                    tr("Start with this bitrate from now on").to_owned()
+                }
+                stream::StartBitrate::Kept(kbps) => trf(
+                    "The next stream starts with {}",
+                    &[&nightjar_desktop_ui::stream_overlay_widgets::bitrate_label(
+                        kbps,
+                    )],
+                ),
+            };
+            let pressed = menu_style::group(ui, |ui| {
+                menu_style::action(ui, Icon::Gauge, &label, None).clicked()
+            });
+            if pressed {
+                s.keep_start_bitrate();
+            }
+        }
         apply
     }
 
@@ -812,6 +885,12 @@ impl Host<'_> {
                             }
                         });
                     });
+                }
+                if rate_change || controls.size_editor {
+                    menu_style::note(
+                        ui,
+                        tr("The frame rate and size you set here are for this session only."),
+                    );
                 }
             });
         }
@@ -1207,11 +1286,7 @@ impl Host<'_> {
                     ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
                 }
             }
-            "reconnect" => {
-                if menu_style::action(ui, Icon::Reconnect, tr("Reconnect"), None).clicked() {
-                    s.exit = Some(Exit::Reconnect);
-                }
-            }
+            "reconnect" => reconnect_row(ui, s),
             // On Power, not beside Disconnect: it reads too much like it. Asked first.
             "end_host_session" => {
                 if menu_style::action(

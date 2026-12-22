@@ -409,6 +409,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("prefer_yuv444", "sharp_color"),
     ("sdr_10bit", "checkbox_enable_sdr_10bit"),
     ("frame_warp", "checkbox_frame_warp"),
+    ("motion_cover", "checkbox_motion_cover"),
     ("rtx_hdr", "list_rtx_hdr"),
     ("rtx_video", "list_rtx_video"),
     ("adaptive_quality", "adaptive_quality_mode"),
@@ -805,7 +806,7 @@ impl Rows<'_> {
         // has none). Customized rows stay outside the fold so they remain easy to see and reset,
         // without masquerading as structural main rows (otherwise a section with no main rows
         // could hide later default rows after a customized row with no fold button to open them).
-        let structural_main = main_row(id);
+        let structural_main = main_row(id) || (self.open == ESSENTIALS && !self.searching());
         let folded = !structural_main && !cfg!(target_os = "tvos") && !pinned;
         // A section without structural main rows here (Advanced on most computers) lists its rows
         // straight away.

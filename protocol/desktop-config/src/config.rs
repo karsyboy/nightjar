@@ -9,6 +9,7 @@ mod host;
 mod migrate;
 mod override_fields;
 mod profiles;
+mod start_bitrate;
 mod store;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub use defaults_gen::{
 pub use enums::*;
 pub use host::*;
 pub use profiles::*;
+pub use start_bitrate::*;
 #[cfg(test)]
 use store::HOTKEYS_FILE;
 pub use store::*;
@@ -41,7 +43,8 @@ pub struct Settings {
     /// Schema migration marker for `settings.json` (1 = one-time `auto_reconnect` and `ui_zoom`
     /// default migrations applied; 2 = one-time `mouse_mode` Capture -> Automatic default
     /// migration applied; 3 = one-time `hide_connection_warnings` false -> true default
-    /// migration applied).
+    /// migration applied; 4 = on Windows, a Lowest latency saved while it was the default is asked
+    /// about once, `balanced_pacing_notice`).
     pub settings_version: u32,
     /// 0x0 is the display's native resolution.
     pub width: u32,
@@ -304,6 +307,10 @@ pub struct Settings {
     /// the picture by the mouse and right-stick input the PC had not seen when it rendered it,
     /// keeping the HUD in place (`stream::frame_warp`). Off by default.
     pub frame_warp: bool,
+    /// Motion cover (Android's `checkbox_motion_cover`): with a PC that offers it, the last whole
+    /// picture keeps moving with the game's camera while the next ones are missing
+    /// (`nightjar_core::motion_cover`). Off by default.
+    pub motion_cover: bool,
     /// What a cold start opens (Android's `list_open_on_start`). Not a per-PC or per-game override.
     pub open_on_start: OpenOnStart,
     /// Open on Home (Continue playing, the library across PCs) when a paired PC has the
@@ -341,11 +348,16 @@ pub struct Settings {
     /// across restarts as Android's `SettingsScreenState` remembers them (`nightjar#422`). No
     /// setting, so no row, reset, profile or per-PC or per-game override carries it.
     pub settings_more_sections: Vec<String>,
-    /// The PC Home's "Set up for this device and …" card is about, offered once after the first
-    /// pairing and cleared when dismissed. No setting, as `settings_more_open`.
+    /// The PC the "Everything is ready" card is about, offered once after the first pairing and
+    /// cleared when dismissed or by the first stream. No setting, as `settings_more_open`.
     pub setup_card_host: Option<u64>,
     /// The card was offered on this install: it never comes back, even after every PC is unpaired.
     pub setup_card_seen: bool,
+    /// The Control Center was opened once on this device: the connecting screen stops saying how.
+    pub control_center_opened: bool,
+    /// Frame pacing was Lowest latency when Balanced became the default (Windows), and nothing says
+    /// whether that was a choice: the launcher asks once, and either answer clears this for good.
+    pub balanced_pacing_notice: bool,
     /// The launcher's size in percent: one of [`UI_ZOOM_STEPS`], or 0 for Auto, which follows the
     /// screen's height (`nightjar-desktop-ui`'s `ui::viewport_scale`). Not a per-PC or per-game override.
     pub ui_zoom: u32,
@@ -377,7 +389,7 @@ pub struct Settings {
     /// keeping background features like the LAN wake relay running. Off by default.
     pub minimize_to_tray: bool,
     /// Desktop-only: confine the mouse cursor to the stream video rectangle while focused in
-    /// windowed or multi-monitor play. Releases on Alt+Tab, Control Center, or input release.
+    /// windowed or multi-monitor play. Releases on Alt+Tab, Control Center, or when the mouse is freed.
     pub pointer_region_lock: bool,
     /// Desktop-only: disable controller navigation of the launcher UI while preserving full
     /// in-stream gamepad passthrough. Off by default.

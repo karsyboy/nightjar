@@ -28,6 +28,19 @@ pub fn prefer_mailbox(renderer: *mut SDL_Renderer) {
     unsafe { SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), PREFER_IMMEDIATE_PROPERTY.as_ptr(), false) };
 }
 
+/// Whether a sync interval of 0 after [`prefer_mailbox`] shows the newest picture at each refresh,
+/// without tearing: the GPU renderer where the display takes MAILBOX, and OpenGL on Wayland, which
+/// never tears and only waits for the compositor with an interval of 1.
+#[cfg(target_os = "linux")]
+pub fn shows_newest(renderer: *mut SDL_Renderer) -> bool {
+    let device = super::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER).cast::<SDL_GPUDevice>();
+    if device.is_null() {
+        return video_driver_is("wayland") && (super::renderer_is(renderer, "opengl") || super::renderer_is(renderer, "opengles2"));
+    }
+    // SAFETY: the live renderer's own window and device.
+    unsafe { SDL_WindowSupportsGPUPresentMode(device, SDL_GetRenderWindow(renderer), SDL_GPU_PRESENTMODE_MAILBOX) }
+}
+
 /// The coming stream presents IMMEDIATE under VRR too (`stream::wl_scanout::vrr_tearing`: without
 /// Tear-free VRR), where `present::prefers_immediate` keeps MAILBOX for a Wayland desktop's VRR.
 #[cfg(target_os = "linux")]
@@ -90,7 +103,8 @@ pub fn swap_facts(window: *mut SDL_Window) -> crate::stream::wl_scanout::SwapFac
 }
 
 /// Draws the launcher on a PQ renderer at the white the compositor shows as its own SDR white
-/// (`stream::wl_scanout::launcher_color_scale`; `launcher`: no stream on screen, which keeps 1.0),
+/// (`stream::wl_scanout::launcher_color_scale`; `launcher`: no stream on screen, which keeps 1.0,
+/// or one that lost HDR, [`stream_white`]),
 /// and lets Nightjar's HDR description follow the output. Whether the scale changed, so the frame
 /// is drawn again.
 #[cfg(target_os = "linux")]
@@ -116,6 +130,55 @@ pub fn launcher_white(renderer: *mut SDL_Renderer, launcher: bool) -> bool {
             return false;
         }
         SDL_SetRenderColorScale(renderer, want)
+    }
+}
+
+/// Draws an HDR stream whose output stopped showing HDR (`lost`) at the white the launcher is
+/// drawn at ([`launcher_white`]): its PQ swapchain stays, where the window's SDR white is not the
+/// one the surface declares, and the picture came out darker or brighter than the desktop. Back
+/// at 1.0 once HDR is back. Whether the scale changed.
+#[cfg(target_os = "linux")]
+pub fn stream_white(renderer: *mut SDL_Renderer, lost: bool) -> bool {
+    let mut have = 1.0;
+    // SAFETY: a live renderer on the thread that draws with it, or null, which SDL refuses.
+    if !lost && (unsafe { !SDL_GetRenderColorScale(renderer, &mut have) } || have == 1.0) {
+        return false;
+    }
+    launcher_white(renderer, lost)
+}
+
+/// The stream kept 1.0 on the PQ swapchain when its display stopped showing HDR.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_stream_that_lost_hdr_has_the_launchers_white_until_hdr_is_back() {
+    use super::renderer::set_output_decision;
+    use crate::handheld::Output;
+    let _sdl = super::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: SDL calls on a surface and renderer made and used on this thread.
+    unsafe {
+        let surface = SDL_CreateSurface(8, 8, SDL_PIXELFORMAT_RGBA32);
+        let renderer = SDL_CreateSoftwareRenderer(surface);
+        assert!(!renderer.is_null(), "{}", super::error());
+        let scale = || {
+            let mut scale = 0.0;
+            assert!(SDL_GetRenderColorScale(renderer, &mut scale));
+            scale
+        };
+        set_output_decision(Some(Ok(Output::Pq)));
+        assert!(!stream_white(renderer, false), "an HDR stream draws at 1.0");
+        assert!(stream_white(renderer, true), "drawn again");
+        // The surface declares white at 203 nits, and the renderer draws it at 80.
+        assert!((scale() - 203.0 / 80.0).abs() < 1e-4, "{}", scale());
+        assert!(!stream_white(renderer, true), "only once");
+        assert!(stream_white(renderer, false), "drawn again with HDR back");
+        assert_eq!(scale(), 1.0);
+        // Without a PQ output the stream's white is right already.
+        set_output_decision(Some(Ok(Output::Scrgb)));
+        assert!(!stream_white(renderer, true));
+        assert_eq!(scale(), 1.0);
+        set_output_decision(None);
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroySurface(surface);
     }
 }
 

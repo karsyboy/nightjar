@@ -121,6 +121,9 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     final ControllerSnapshotMaps.IntMap<InputDeviceContext> inputDeviceContexts =
             new ControllerSnapshotMaps.IntMap<>(InputDeviceContext[]::new);
+    final android.util.SparseArray<android.util.SparseBooleanArray> heldRemoteKeys = new android.util.SparseArray<>();
+    /** Whether {@link #heldRemoteKeys} has any, readable without the lock. */
+    private volatile boolean remoteKeyHeld;
     final ControllerSnapshotMaps.IntMap<UsbDeviceContext> usbDeviceContexts =
             new ControllerSnapshotMaps.IntMap<>(UsbDeviceContext[]::new);
     final ControllerSnapshotMaps.SlotMap<AbstractController> waveformControllers =
@@ -164,6 +167,21 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     private final HandlerThread backgroundHandlerThread;
     final Handler backgroundThreadHandler;
     final MotionSensorThread motionSensorThread = new MotionSensorThread();
+    final ControllerHostOutputs hostOutputs = new ControllerHostOutputs(new ControllerHostOutputs.Sink() {
+        @Override public void stopAllRumble() {
+            rumble.clearSecondaryState();
+            for (short slot = 0; slot < 16; slot++) {
+                handleRumble(slot, (short) 0, (short) 0);
+                handleRumbleTriggers(slot, (short) 0, (short) 0);
+            }
+        }
+        @Override public void rumble(short controllerNumber, short low, short high) { handleRumble(controllerNumber, low, high); }
+        @Override public void rumbleTriggers(short controllerNumber, short left, short right) { handleRumbleTriggers(controllerNumber, left, right); }
+        @Override public void adaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft, byte typeRight, byte[] left, byte[] right) {
+            handleSetAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
+        }
+        @Override public void led(short controllerNumber, byte r, byte g, byte b) { handleSetControllerLED(controllerNumber, r, g, b); }
+    });
     final Object motionSendLock = new Object();
     boolean hasGameController, connectionStarted;
     volatile boolean stopped = false;
@@ -333,6 +351,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     }
 
     @Override public synchronized void onInputDeviceAdded(int deviceId) { slots.onInputDeviceAdded(deviceId); }
+    // heldRemoteKeys stays: Android cancels a gone remote's held keys after this, and those releases must still
+    // reach the PC. One that never comes changes no later device's keys: Android gives each a new number.
     @Override public synchronized void onInputDeviceRemoved(int deviceId) { slots.onInputDeviceRemoved(deviceId); }
     @Override public synchronized void onInputDeviceChanged(int deviceId) { slots.onInputDeviceChanged(deviceId); }
 
@@ -390,15 +410,16 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     public void releaseInput() { gamepad.releaseInput(true); }
 
     /** Clears active and focus-cached rumble across all slots (e.g. when Quick Suspend pauses the game). */
-    public void stopAllRumble() {
-        backgroundThreadHandler.post(() -> {
-            rumble.clearSecondaryState();
-            for (short slot = 0; slot < 16; slot++) {
-                rumble.handleRumble(slot, (short) 0, (short) 0);
-                rumble.handleRumbleTriggers(slot, (short) 0, (short) 0);
-            }
-        });
+    public void stopAllRumble() { hostOutputs.stopAllRumble(); }
+
+    /** The PC's outputs for a controller, on the thread that receives them: {@link #hostOutputs} runs them. */
+    public void hostRumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) { hostOutputs.rumble(controllerNumber, lowFreqMotor, highFreqMotor); }
+    public void hostRumbleTriggers(short controllerNumber, short leftTrigger, short rightTrigger) { hostOutputs.rumbleTriggers(controllerNumber, leftTrigger, rightTrigger); }
+    public void hostControllerLED(short controllerNumber, byte r, byte g, byte b) { hostOutputs.led(controllerNumber, r, g, b); }
+    public void hostAdaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft, byte typeRight, byte[] left, byte[] right) {
+        hostOutputs.adaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
     }
+    public void hostSteamHaptic(short controllerNumber, byte[] report) { hostOutputs.post(() -> handleSteamHaptic(controllerNumber, report)); }
 
     public void submitAudioHapticsRumble(short low, short high) {
         rumble.submitAudioHapticsRumble(low, high, SystemClock.uptimeMillis());
@@ -672,7 +693,44 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     static boolean isController(InputDevice device) { return ControllerDeviceClassifier.isController(device); }
     public static boolean isRemoteControlDevice(InputDevice device) { return ControllerDeviceClassifier.isRemoteControlDevice(device); }
+    public static boolean looksLikeRemote(InputDevice device) { return ControllerDeviceClassifier.looksLikeRemote(device); }
     public static boolean isRemoteControlEvent(KeyEvent event) { return ControllerDeviceClassifier.isRemoteControlEvent(event); }
+    public boolean routeAsRemoteKey(KeyEvent event) {
+        if (isRemoteControlEvent(event)) return true;
+        if (KeyEvent.isGamepadButton(event.getKeyCode())) return false;
+        // Every key press asks. Other threads hold the lock across sensor and USB calls, so only a
+        // remote's own keys may wait for it.
+        if (!remoteKeyHeld && !mayBeRemoteKey(event)) return false;
+        return routeRemoteKeyLocked(event);
+    }
+    private boolean mayBeRemoteKey(KeyEvent event) {
+        return !inputDeviceContexts.containsKeyInt(event.getDeviceId())
+                && classifier.awaitingGamepadButton(event.getDevice());
+    }
+    private synchronized boolean routeRemoteKeyLocked(KeyEvent event) {
+        // A D-pad press and the gamepad button confirming this device can share a timestamp.
+        // Keep each held key on its original route until its own release.
+        int device = event.getDeviceId(), key = event.getKeyCode();
+        android.util.SparseBooleanArray held = heldRemoteKeys.get(device);
+        if (held != null && held.get(key)) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                held.delete(key);
+                if (held.size() == 0) heldRemoteKeys.remove(device);
+                remoteKeyHeld = heldRemoteKeys.size() != 0;
+            }
+            return true;
+        }
+        if (!mayBeRemoteKey(event)) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            if (held == null) {
+                held = new android.util.SparseBooleanArray();
+                heldRemoteKeys.put(device, held);
+            }
+            held.put(key, true);
+            remoteKeyHeld = true;
+        }
+        return true;
+    }
     public static boolean isGameControllerDevice(InputDevice device) { return ControllerDeviceClassifier.isGameControllerDevice(device); }
     public static short getAttachedControllerMask(Context context) { return ControllerDeviceClassifier.getAttachedControllerMask(context); }
     public static short getAttachedPlayStationMask(Context context) { return ControllerDeviceClassifier.getAttachedPlayStationMask(context); }

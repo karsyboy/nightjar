@@ -6,11 +6,13 @@ use super::*;
 mod flip;
 mod pacing;
 mod pump;
+mod unseen;
 
 #[cfg(test)]
 use pump::{ModeApply, ai_in_effect, mode_to_apply, setup_size};
 pub(super) use pump::{StreamSizes, Unshown, frame_shares};
 use pump::{UNSHOWN_BEFORE_FALLBACK, exclusive_fullscreen};
+pub(super) use unseen::Unseen;
 
 /// The end of a stream whose packed 4:4:4 pictures cannot be shown.
 const PACKED_UNSHOWN: &str = en(
@@ -100,6 +102,12 @@ impl Streaming {
             .as_ref()
             .or_else(|| probe.map(race_probe::RaceProbe::verdict));
         let interval = self.vrr.step(&mut self.pacer.mode, verdict, now);
+        // The renderer gets its interval again when Balanced's grid begins or ends (`linux_interval`).
+        #[cfg(target_os = "linux")]
+        let refresh_output = {
+            let grid = self.pacer.host_grid();
+            refresh_output | (std::mem::replace(&mut self.grid_presents, grid) != grid)
+        };
         #[cfg(target_os = "linux")]
         if let Some(kms) = self.kms.as_mut().filter(|kms| kms.engaged()) {
             kms.set_tearing(self.pacer.mode != PacingMode::Vsync);
@@ -147,7 +155,7 @@ impl Streaming {
         let interval = self
             .vrr
             .renderer_interval(interval, display_vrr, refresh_output)
-            .map(|interval| self.gamescope_interval(renderer, interval));
+            .map(|interval| self.linux_interval(renderer, interval));
         #[cfg(not(target_os = "linux"))]
         let _ = (display_vrr, refresh_output);
         if self.pacer.mode != before {
@@ -339,6 +347,21 @@ impl Streaming {
                     self.skipped.hold(),
                     self.plan.display.refresh_hz,
                 )
+            } else if let Some(limit) = self
+                .reading_wait
+                .limit(self.plan.display.refresh_hz)
+                .filter(|_| {
+                    blank.is_none()
+                        && !latch
+                        && direct_motion::reads_input()
+                        && present::presents_at_vsync(renderer)
+                })
+            {
+                // Windows gives this thread keys and clicks the filter would send: it waits for its
+                // turn itself, reading them, where DXGI's own wait would keep them.
+                let done =
+                    present::present_without_waiting(renderer, limit, self.plan.display.refresh_hz);
+                self.reading_wait.done(done)
             } else {
                 present::NoWait::Failed
             };
@@ -461,9 +484,9 @@ impl Streaming {
             );
             dst.x += origin.0;
             dst.y += origin.1;
-            self.mobile.last_video_rect = Some((dst, (w, h)));
             let output = (dst.w as i32, dst.h as i32);
             let input = self.texture.size();
+            self.mobile.keep_video_rect(input, dst, (w, h));
             // An OS cursor is made at the size the picture draws it, and made again when a
             // resize or scaling change moves that scale.
             self.cursor.set_picture(&dst, input, density);
@@ -576,7 +599,12 @@ impl Streaming {
                             super::metalfx::blocker(&super::metalfx::Conditions {
                                 failed: self.upscale_failed,
                                 hdr: self.texture.is_hdr(),
-                                frame_warp: self.frame_warp.is_some(),
+                                frame_warp: self
+                                    .facts
+                                    .frame_warp
+                                    .as_ref()
+                                    .is_some_and(|warp| warp.warps()),
+                                motion_cover: self.frame_warp.is_some(),
                                 metal_renderer: !SDL_GetRenderMetalLayer(renderer).is_null(),
                                 hardware: source.is_some(),
                                 bt2020: source
@@ -883,17 +911,12 @@ impl Streaming {
         if self.phase_lock_enabled() && self.focused && !self.menu_visible {
             if !p.phase_sampled {
                 p.phase_sampled = true;
-                // With no refreshes to spare a picture has to make the desktop's deadline, which comes before the refresh.
+                // A picture has to make its path's deadline, which comes before the refresh.
                 let refresh_hz = self.active_refresh_hz();
                 let skipping = self.no_wait_present
                     && !self.skipped.waits()
                     && self.pacer.skips_instead_of_waiting(refresh_hz);
                 let exclusive = exclusive_fullscreen(renderer);
-                let room_us = if self.pacer.host_grid() {
-                    present::HOST_GRID_LATCH_ROOM_US
-                } else {
-                    0
-                };
                 let held = self.vrr.held(self.pacer.mode);
                 let fallback_refresh_ns = (1e9 / f64::from(refresh_hz.max(1.0))).round() as i64;
                 #[cfg(target_os = "linux")]
@@ -945,13 +968,18 @@ impl Streaming {
                 // present raced the refresh.
                 let aim_us = if held > 1 && has_hold_anchor {
                     phase::held_present_lead_us(refresh_us, self.held_guard_us) as i64
+                } else if let Some(aim_us) = self.pacer.grid_aim_us() {
+                    aim_us
                 } else {
-                    present::phase_lock_aim_us(
-                        skipping,
-                        exclusive,
-                        self.present_deadline_us,
-                        refresh_hz,
-                    ) + room_us
+                    let deadline_us = self.deadline_us(renderer, refresh_hz);
+                    #[cfg(target_os = "linux")]
+                    let wayland = crate::sdl::video_driver_is("wayland");
+                    #[cfg(not(target_os = "linux"))]
+                    let wayland = false;
+                    let quickest = cfg!(target_os = "linux")
+                        && !wayland
+                        && self.settings.frame_pacing == config::FramePacing::Latency;
+                    present::phase_lock_aim_us(quickest, skipping, exclusive, deadline_us)
                 };
                 let timing = phase::aimed(timing, aim_us);
                 // Steady-report suppression requires a miss signal (`MissWatch` -> `phase.missed()`)
@@ -1048,7 +1076,8 @@ impl Streaming {
         } else {
             u64::try_from(host_us).ok().filter(|&us| us > 0)
         };
-        if let Some(host_capture_us) = capture_host_us {
+        // Without a decode time it waited while the window was minimized (`render::unseen`).
+        if let Some(host_capture_us) = capture_host_us.filter(|_| p.decoded.ready_us != 0) {
             let now_us = session::now_us();
             if let Some(estimate) = self.capture_clock.estimate(now_us, host_capture_us) {
                 let id = u64::from(p.decoded.number);
@@ -1092,6 +1121,33 @@ impl Streaming {
         }
     }
 
+    /// The pictures the compositor answered for since the last look: the doctor's display time runs
+    /// to the glass, and the next held picture's turn counts from there.
+    #[cfg(target_os = "linux")]
+    fn take_glass_answers(&mut self) {
+        for shown in self.glass.poll(session::now_us()) {
+            if self.vrr.check
+                && self.vrr.fallback == PacingMode::Vsync
+                && self.pacer.mode == PacingMode::HostTimes
+                && self.settings.fractional_vsync
+                && let Some(probe) = self.race_probe.as_mut()
+                && let Some(hz) = self.plan.display.reported_refresh_hz()
+            {
+                probe.observe_wayland(shown, hz, self.shared.fps_millihz.load(Ordering::Relaxed));
+            }
+            let Some(answer) = crate::timing_csv::Glass::presented(shown) else {
+                continue;
+            };
+            if let Some(glass_us) = answer.at_us {
+                self.doctor.shown(0, shown.ready_us, glass_us);
+                self.held_clock.shown(shown.frame, glass_us);
+                self.capture_latency
+                    .record_display(u64::from(shown.frame), glass_us, 0);
+            }
+            self.glass_row = answer;
+        }
+    }
+
     /// Shows the due picture, if any. Returns whether something was drawn.
     pub fn present(
         &mut self,
@@ -1099,8 +1155,15 @@ impl Streaming {
         mut draw_overlay: impl FnMut(&mut Self, *mut SDL_Renderer),
     ) -> bool {
         phase::clear_frame_egl_sync();
-        if self.exit.is_some() || self.check_render_device_lost() {
+        if self.exit.is_some()
+            || self.check_render_device_lost()
+            || self.rests_unseen(renderer, self.draws_unseen())
+        {
             return false;
+        }
+        // The planes gave up, or a color LUT took the pictures from them: the renderer shows them.
+        if self.reported_on_planes != self.kms_usable() {
+            self.send_display_caps(renderer);
         }
         // An HDR stream whose output stops showing HDR for a held second plays on in SDR: an HDR10
         // picture is drawn tone mapped to the output (SDL's draw of the texture, or the direct and
@@ -1124,7 +1187,16 @@ impl Streaming {
                 });
                 self.needs_redraw = true;
             }
+            #[cfg(target_os = "linux")]
+            {
+                let lost = self.hdr_output.is_some_and(|output| !output.shown);
+                self.needs_redraw |= crate::sdl::stream_white(renderer, lost);
+            }
         }
+        // After a pause the last picture's answer has long been there: read before `sync_vrr` asks
+        // whether the display still tells its times.
+        #[cfg(target_os = "linux")]
+        self.take_glass_answers();
         self.sync_vrr(renderer, false);
         if !self.phase_lock_enabled() {
             self.phase.reset();
@@ -1139,9 +1211,6 @@ impl Streaming {
             self.offset.rtt_us(),
         );
         self.pacer.set_link_profile(profile);
-        if self.pacer.host_grid() {
-            self.sync_host_grid(renderer);
-        }
         let now = session::now_us();
         #[cfg(target_os = "linux")]
         if self.should_defer_kms_commit(now) {
@@ -1167,6 +1236,9 @@ impl Streaming {
             .replaced
             .fetch_add(u64::from(dropped), Ordering::Relaxed);
         let mut has_picture = picture.is_some();
+        if has_picture && self.pacer.host_grid() {
+            self.sync_host_grid(renderer);
+        }
         // Without a picture or a redraw, the held picture may go out again: for a VRR panel
         // about to refresh by itself, or shifted anew by Frame Warp.
         let kept = !has_picture && !self.needs_redraw && self.lfc_repeat(now);
@@ -1253,8 +1325,8 @@ impl Streaming {
             self.sample_phase(renderer, p, begin);
             // Only a picture on the screen counts as the stream's video (`has_picture`, the
             // no-video watchdog, `video_started`). A refused `skipped_picture` was already
-            // uploaded into `self.texture` / `direct_planes` / `held`, so retrying it must not
-            // re-consume its `GpuPlanes` `Lease` or `Picture::Taken` unless the texture was destroyed.
+            // uploaded into `self.texture` / `direct_planes` / `held`. After a texture reset,
+            // only a picture that still owns its source can be uploaded again.
             if p.uploaded && self.uploaded_epoch != self.texture.destroy_epoch() {
                 p.uploaded = false;
             }
@@ -1314,39 +1386,13 @@ impl Streaming {
             self.glass
                 .next_picture(p.decoded.number, p.decoded.ready_us);
         }
-        // The pictures the compositor answered for: the doctor's display time runs to the glass.
-        // Before the present and its hold, which count the turn from the last picture's answer:
-        // it comes at that picture's refresh, after the poll that followed its own present.
+        // Again before the present and its hold, which count the turn from the last picture's answer:
+        // it comes at that picture's refresh, which may only just have been.
         #[cfg(target_os = "linux")]
         let (glass_row, to_glass) = {
-            let now = session::now_us();
-            let mut row = crate::timing_csv::Glass::default();
-            for shown in self.glass.poll(now) {
-                if self.vrr.check
-                    && self.vrr.fallback == PacingMode::Vsync
-                    && self.pacer.mode == PacingMode::HostTimes
-                    && self.settings.fractional_vsync
-                    && let Some(probe) = self.race_probe.as_mut()
-                    && let Some(hz) = self.plan.display.reported_refresh_hz()
-                {
-                    probe.observe_wayland(
-                        shown,
-                        hz,
-                        self.shared.fps_millihz.load(Ordering::Relaxed),
-                    );
-                }
-                let Some(answer) = crate::timing_csv::Glass::presented(shown) else {
-                    continue;
-                };
-                if let Some(glass_us) = answer.at_us {
-                    self.doctor.shown(0, shown.ready_us, glass_us);
-                    self.held_clock.shown(shown.frame, glass_us);
-                    self.capture_latency
-                        .record_display(u64::from(shown.frame), glass_us, 0);
-                }
-                row = answer;
-            }
-            (row, self.glass.timing(now))
+            self.take_glass_answers();
+            let row = std::mem::take(&mut self.glass_row);
+            (row, self.glass.timing(session::now_us()))
         };
         #[cfg(not(target_os = "linux"))]
         let (glass_row, to_glass) = (crate::timing_csv::Glass::default(), false);

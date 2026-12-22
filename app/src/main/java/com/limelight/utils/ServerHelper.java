@@ -15,6 +15,7 @@ import com.limelight.R;
 import com.limelight.ShortcutTrampoline;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.computers.GameAction;
 import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.JniNativeApiTransport;
@@ -210,6 +211,7 @@ public class ServerHelper {
         intent.putExtra(Game.EXTRA_MONITOR_RESUME, app.getRole() == NvApp.Role.REMOTE_MONITOR);
         intent.putExtra(Game.EXTRA_UNIQUEID, uniqueId);
         intent.putExtra(Game.EXTRA_PC_UUID, computer.uuid);
+        intent.putExtra(Game.EXTRA_SERVER_ID, computer.serverId());
         intent.putExtra(Game.EXTRA_PC_NAME, computer.displayName());
         String replaced = replacedAppName(computer, app, appList(parent, computer));
         if (replaced != null) {
@@ -317,6 +319,11 @@ public class ServerHelper {
      * the PC answered but did not quit the game.
      */
     static String quitFailure(Context context, String appName, Exception error) {
+        if (error instanceof NativeApiException
+                && "not_session_owner".equals(((NativeApiException) error).getCode())) {
+            // Only once the PC's library no longer has the named game running: see closeGameIfAllowed.
+            return context.getString(R.string.library_replace_changed);
+        }
         if (error instanceof HostHttpResponseException && ((HostHttpResponseException) error).getErrorCode() == 599) {
             // The host lets only the device that started the session end it.
             return context.getString(R.string.applist_quit_other_device);
@@ -330,6 +337,13 @@ public class ServerHelper {
         return context.getString(R.string.applist_quit_fail_check, appName);
     }
 
+    /** Says that {@code app} is being quit, as {@link #doQuitReporting} does when it begins. */
+    public static Toast showQuitting(Activity parent, NvApp app) {
+        Toast toast = Toast.makeText(parent, parent.getResources().getString(R.string.applist_quit_app) + " " + app.getAppName() + "...", Toast.LENGTH_SHORT);
+        toast.show();
+        return toast;
+    }
+
     /** Like the plain quit, but {@code onDone} learns whether the host closed the game; it runs on any thread. */
     public static void doQuitReporting(final Activity parent,
                               final ComputerDetails computer,
@@ -337,11 +351,11 @@ public class ServerHelper {
                               final ComputerManagerService.ComputerManagerBinder managerBinder,
                               final java.util.function.Consumer<Boolean> onDone) {
         if (!computer.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
-            Toast.makeText(parent, R.string.host_launch_permission_denied, Toast.LENGTH_LONG).show();
+            GameAction.say(parent, R.string.host_launch_permission_denied);
             onDone.accept(false);
             return;
         }
-        Toast.makeText(parent, parent.getResources().getString(R.string.applist_quit_app) + " " + app.getAppName() + "...", Toast.LENGTH_SHORT).show();
+        showQuitting(parent, app);
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -355,7 +369,7 @@ public class ServerHelper {
                         HostEndpoint endpoint = HostEndpoint.of(computer, managerBinder.getUniqueId(),
                                 PlatformBinding.getCryptoProvider(parent));
                         closed = endpoint != null && new NativeApiClient(new JniNativeApiTransport(), endpoint)
-                                .closeGameIfAllowed();
+                                .closeGameIfAllowed(app);
                     }
                     if (closed) {
                         quit = true;

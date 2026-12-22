@@ -115,6 +115,18 @@ final class HostFlowRoutes {
         }
     }
 
+    /**
+     * Why a pairing failed: the PC's own words, quoted, when they say what to do; else Nightjar's advice, followed
+     * by those words. The native side sends only cleaned words that came from the PC being paired.
+     */
+    static String pairFailureText(Context context, JSONObject result) {
+        String advice = context.getString(pairFailureRes(result.optInt("kind", 10)));
+        String reason = result.optString("reason", "");
+        if (reason.isEmpty()) return advice;
+        String says = context.getString(R.string.pair_pc_says, reason);
+        return result.optBoolean("reason_complete") ? says : advice + "\n\n" + says;
+    }
+
     static boolean alreadyPaired(PairState state, PairingLink link, X509Certificate pinned) {
         return NightjarPolicyJni.alreadyPaired(state == PairState.PAIRED, link != null, pinned != null);
     }
@@ -544,14 +556,16 @@ final class HostFlowRoutes {
 
     static void runPairWorker(
             Activity activity, HostActions actions, ComputerManagerService.ComputerManagerBinder binder,
-            ComputerDetails computer, PairingLink link, String pin, boolean oneTimePin,
+            ComputerDetails selected, PairingLink link, String pin, boolean oneTimePin,
             String passphrase, int generation) {
+        ComputerDetails computer = new ComputerDetails(selected);
         String message = null;
         boolean success = false;
         long httpHandle = 0;
         try {
             binder.waitForPollingStopped();
             if (!actions.currentPairing(generation)) return;
+            String selection = binder.pairingSelection(computer);
             ComputerDetails.AddressTuple addr = ServerHelper.getCurrentAddressFromComputer(computer);
             if (addr == null) {
                 message = activity.getString(R.string.pair_connection_fix);
@@ -571,27 +585,31 @@ final class HostFlowRoutes {
                 } else {
                     int mode = link != null ? 2 : (oneTimePin ? 1 : 0);
                     JSONObject res = new JSONObject(NightjarHostsJni.hostFlowPair(
-                            httpHandle, binder.hostManagerHandle(), mode, pin,
+                            httpHandle, binder.hostManagerHandle(), selection, mode, pin,
                             passphrase == null ? "" : passphrase, link == null ? "" : link.text,
                             computer.serverCert != null, computer.runningGameId != 0));
                     if (res.optBoolean("ok")) {
                         byte[] der = Base64.decode(res.optString("cert_b64", ""), Base64.DEFAULT);
                         ComputerDetails stored = binder.getComputer(computer.uuid);
-                        if (stored != null && der.length > 0) {
+                        if (stored != null && der.length > 0 && computer.serverId().equals(stored.serverId())
+                                && java.util.Objects.equals(stored.serverCert, computer.serverCert)) {
                             X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                                     .generateCertificate(new ByteArrayInputStream(der));
                             // The HTTP call can return while a cancellation or a replacement request is in flight.
                             if (!actions.currentPairing(generation)) return;
-                            stored.serverCert = certificate;
-                            binder.setServerCertificate(computer.uuid, der);
-                            binder.invalidateStateForComputer(computer.uuid);
-                            success = true;
-                            com.limelight.console.SetupCard.offer(activity.getApplicationContext(), stored);
+                            if (binder.savePairing(selection, der)) {
+                                stored.serverCert = certificate;
+                                binder.invalidateStateForComputer(computer.uuid);
+                                success = true;
+                                com.limelight.console.SetupCard.offer(activity.getApplicationContext(), stored);
+                            } else {
+                                message = activity.getString(R.string.pair_fail);
+                            }
                         } else {
                             message = activity.getString(R.string.pair_fail);
                         }
                     } else {
-                        message = activity.getString(pairFailureRes(res.optInt("kind", 10)));
+                        message = pairFailureText(activity, res);
                     }
                 }
             }

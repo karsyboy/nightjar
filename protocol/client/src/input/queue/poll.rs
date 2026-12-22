@@ -5,8 +5,9 @@ use std::time::Instant;
 use rubylight_protocol::direct_input::FLAG_ADDITIVE;
 
 use super::{
-    entry_channel, is_controller_setup_for, is_controller_touch_barrier_for, is_mouse_entry, Entry,
-    InputBatch, InputPacket, InputQueue, InputSink, Pending, TEXT_SETTLE,
+    entry_channel, entry_kind, is_controller_setup_for, is_controller_touch_barrier_for,
+    is_mouse_entry, Entry, InputBatch, InputKind, InputPacket, InputQueue, InputSink, Pending,
+    TEXT_SETTLE,
 };
 use crate::control::wire::Delivery;
 use crate::input::packets::{motion_type, touch_event, InputEvent};
@@ -61,6 +62,7 @@ impl InputQueue {
         let mut waited_for_window = false;
         if self.holding && !contact_lost {
             if hold_reliable {
+                self.watch.waited_for_window(now);
                 return (None, true);
             }
             self.release_held(out);
@@ -151,7 +153,7 @@ impl InputQueue {
                                 continue;
                             }
                         }
-                        Entry::AbsoluteMouse => {
+                        Entry::AbsoluteMouse(_) => {
                             let use_direct = !self.holding && self.direct_input.is_some();
                             let blocked_before =
                                 self.entries.iter().take(index).any(is_mouse_entry);
@@ -199,7 +201,7 @@ impl InputQueue {
                     {
                         self.last_mouse.map(|t| t + relative_interval)
                     }
-                    Entry::AbsoluteMouse
+                    Entry::AbsoluteMouse(_)
                         if !self.entries.iter().skip(index + 1).any(is_mouse_entry) =>
                     {
                         self.last_mouse.map(|t| t + motion_interval)
@@ -217,7 +219,7 @@ impl InputQueue {
                 if let Some(at) = wait_until
                     && now < at
                 {
-                    if matches!(entry, Entry::RelativeMouse | Entry::AbsoluteMouse) {
+                    if matches!(entry, Entry::RelativeMouse | Entry::AbsoluteMouse(_)) {
                         self.mouse_timer_armed = true;
                     }
                     wake = Some(wake.map_or(at, |w| w.min(at)));
@@ -228,7 +230,8 @@ impl InputQueue {
                     break;
                 }
             }
-            let entry = self.entries.remove(index).expect("entry at index exists");
+            let (entry, since) = self.entries.remove(index).expect("entry at index exists");
+            let made = entry_kind(&entry);
             match entry {
                 Entry::Event(pending) => {
                     if let InputEvent::Pen { event, buttons, .. } = pending.event
@@ -236,23 +239,26 @@ impl InputQueue {
                     {
                         let latest = self.collapse_pen(index, pending, event, buttons);
                         self.last_pen = Some(now);
-                        self.emit(latest, contact_lost, out);
+                        self.emit(latest, made, contact_lost, out);
+                        if !contact_lost {
+                            self.watch.left(made, since, now);
+                        }
                         continue;
                     }
                     if let InputEvent::Keyboard { .. } = pending.event {
                         // A key event means Windows needs `TEXT_SETTLE` before later text.
                         self.text_ready_at = None;
                     }
-                    self.emit(pending, contact_lost, out);
+                    self.emit(pending, made, contact_lost, out);
                 }
-                Entry::Controller { id, state } => {
+                Entry::Controller { id, state, .. } => {
                     if let InputEvent::Controller { number, .. } = state.event {
                         let slot = &mut self.controller_batch[usize::from(number)];
                         if *slot == Some(id) {
                             *slot = None;
                         }
                     }
-                    self.emit(state, contact_lost, out);
+                    self.emit(state, made, contact_lost, out);
                 }
                 Entry::RelativeMouse => {
                     let split = |remaining: i32| remaining.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
@@ -272,19 +278,19 @@ impl InputQueue {
                         } else {
                             self.relative.0 -= i32::from(dx);
                             self.relative.1 -= i32::from(dy);
-                            self.emit(Pending::new(event), contact_lost, out);
+                            self.emit(Pending::new(event), made, contact_lost, out);
                         }
                     }
                     if held_back {
-                        self.entries.insert(index, Entry::RelativeMouse);
+                        self.entries.insert(index, Entry::RelativeMouse, since);
                         index += 1;
+                        continue;
                     } else {
                         self.relative_dirty = false;
                         self.last_mouse = Some(now);
                     }
                 }
-                Entry::AbsoluteMouse => {
-                    let (x, y, width, height) = self.absolute;
+                Entry::AbsoluteMouse((x, y, width, height)) => {
                     // GFE's scaling cannot reach the far edge without the reference size less one.
                     let event = InputEvent::MousePosition {
                         x,
@@ -298,16 +304,15 @@ impl InputQueue {
                         // Keep continuous coalesced absolute motion on Direct UDP so it stays on
                         // one ordered channel instead of interleaving ENet and Direct UDP.
                         if self.try_send_direct(&event, 0) {
-                            self.absolute_dirty = false;
                             self.last_mouse = Some(now);
                         } else if hold_reliable {
-                            self.entries.insert(index, Entry::AbsoluteMouse);
+                            self.entries.insert(index, entry, since);
                             waited_for_window = true;
                             index += 1;
+                            continue;
                         } else {
-                            self.absolute_dirty = false;
                             self.last_mouse = Some(now);
-                            self.emit(Pending::new(event), contact_lost, out);
+                            self.emit(Pending::new(event), made, contact_lost, out);
                         }
                     } else {
                         // Ordered before another queued mouse event (e.g. a click): send reliably
@@ -316,9 +321,8 @@ impl InputQueue {
                         if use_direct {
                             let _ = self.try_send_direct(&event, 0);
                         }
-                        self.absolute_dirty = false;
                         self.last_mouse = Some(now);
-                        self.emit(Pending::new(event), contact_lost, out);
+                        self.emit(Pending::new(event), made, contact_lost, out);
                     }
                 }
                 Entry::Motion { number, kind } => {
@@ -345,6 +349,7 @@ impl InputQueue {
                             delivery,
                             event,
                         },
+                        made,
                         contact_lost,
                         out,
                     );
@@ -355,18 +360,25 @@ impl InputQueue {
                     self.text_ready_at = Some(now);
                     if contact_lost {
                         // Text typed while the host is silent would arrive late.
-                        self.note_held();
+                        self.note_held(made);
                         continue;
                     }
                     for code_point in code_points(&text) {
                         self.emit(
                             Pending::new(InputEvent::Text(code_point.to_vec())),
+                            made,
                             contact_lost,
                             out,
                         );
                     }
                 }
             }
+            if !contact_lost {
+                self.watch.left(made, since, now);
+            }
+        }
+        if waited_for_window {
+            self.watch.waited_for_window(now);
         }
         (wake, waited_for_window)
     }
@@ -405,7 +417,7 @@ impl InputQueue {
             if *next_event != event || *next_buttons != buttons {
                 break;
             }
-            let Some(Entry::Event(next)) = self.entries.remove(index) else {
+            let Some((Entry::Event(next), _)) = self.entries.remove(index) else {
                 unreachable!("entry at index was a pen event");
             };
             // A button change travels reliably; the newer move that carries the same
@@ -419,9 +431,15 @@ impl InputQueue {
         pending
     }
 
-    fn emit<S: InputSink>(&mut self, pending: Pending, contact_lost: bool, out: &mut S) {
+    fn emit<S: InputSink>(
+        &mut self,
+        pending: Pending,
+        kind: Option<InputKind>,
+        contact_lost: bool,
+        out: &mut S,
+    ) {
         if contact_lost {
-            self.hold(pending);
+            self.hold(pending, kind);
             return;
         }
         note_sent(self.frame_warp.as_deref(), &pending.event);

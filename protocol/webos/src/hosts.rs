@@ -7,17 +7,22 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
-use nightjar_core::hosts::HostEntry;
-use nightjar_core::hosts::manager::{HostManager, HostSnapshot};
-use nightjar_core::hosts::pairing::{PairSecret, execute_pair_checked};
-use nightjar_core::http::HostClient;
+use nightjar_core::connect::launch::is_retryable_http_error;
+use nightjar_core::hosts::manager::{HostManager, HostSnapshot, LinkAddOutcome};
+use nightjar_core::hosts::pairing::{PairSecret, execute_pair_for_entry};
+use nightjar_core::hosts::{EndpointSlot, HostEntry};
+use nightjar_core::http::{Error as HttpError, HostClient};
+use nightjar_desktop_config::config::HostRecord;
+use nightjar_desktop_config::failure_text;
+use nightjar_desktop_config::strings::{en, tr};
+use nightjar_desktop_ui::hosts as words;
 use nightjar_policy::hosts::DEFAULT_HTTP_PORT;
 use nightjar_policy::hosts::pairing::PairFailureKind;
 use nightjar_policy::http::{App, ServerInfo};
 
-use crate::app::{Event, send_event};
+use crate::app::{AddedPc, Event, send_event};
 use crate::logf;
 
 /// Disk budget for cached box-art thumbnails under `<data_dir>/covers/` (40 MiB).
@@ -25,21 +30,138 @@ const COVER_DISK_BUDGET: u64 = 40 * 1024 * 1024;
 /// High-water mark above [`COVER_DISK_BUDGET`] before scanning the disk cache to prune.
 const COVER_DISK_HIGH_WATER: u64 = COVER_DISK_BUDGET + 4 * 1024 * 1024;
 
+/// What the cache holds for a game whose PC has no cover. Never an empty file: a power cut leaves
+/// those where a cover was being written.
+const NO_COVER: &[u8] = b"no cover";
+/// The most memory a decoded cover may take: a TV gives an app little, and draws the cover at
+/// 360x480.
+const COVER_DECODE_BYTES: u64 = 96 * 1024 * 1024;
+/// The most pixels a cover may have on a side. A progressive JPEG's coefficients take about twice
+/// the decoded picture's memory on top, which the limit above does not count.
+const COVER_MOST_SIDE: u32 = 4096;
+
 const MDNS_SERVICE: &str = "_nvstream._tcp.local.";
 
-/// Where and how to reach a PC for one request.
-struct Reach {
-    address: String,
-    http_port: u16,
-    https_port: u16,
-    cert_der: Option<Vec<u8>>,
+/// Build the request from the same snapshot used for identity and pairing checks.
+fn request_client(manager: &HostManager, selected: &HostSnapshot) -> Result<HostClient, String> {
+    let endpoint = selected.request_endpoint();
+    manager
+        .pool()
+        .take(
+            &endpoint.address,
+            endpoint.port,
+            selected.request_https_port(),
+            selected.entry.server_certificate_der().as_deref(),
+        )
+        .map(|(client, _)| client)
+        .map_err(|e| e.to_string())
+}
+
+/// Keep the expected server ID and TLS pin from one registry snapshot.
+pub struct SelectedClient {
+    client: HostClient,
+    server_id: String,
+}
+
+impl SelectedClient {
+    pub fn verify(&self) -> Result<(HostClient, ServerInfo), Refusal> {
+        let info = self
+            .client
+            .server_info_https()
+            .map_err(|e| Refusal::of(&e))?;
+        verify_identity(&self.server_id, &info)?;
+        Ok((self.client.detached(), info))
+    }
+}
+
+/// Why a request to the PC failed, for the player, and whether asking again can help.
+pub struct Refusal {
+    pub text: String,
+    /// The connection failed, not the PC's answer: a recovery tries again.
+    pub retry: bool,
+}
+
+impl Refusal {
+    pub fn of(error: &HttpError) -> Self {
+        Self {
+            text: request_text(error),
+            retry: is_retryable_http_error(error),
+        }
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(text: String) -> Self {
+        Self { text, retry: false }
+    }
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        refusal.text
+    }
+}
+
+const NOT_PAIRED: &str = en("This PC is not paired.");
+
+/// A request to the PC that failed, for the player; the error itself goes to the log.
+pub fn request_text(error: &HttpError) -> String {
+    logf!("the request to the PC failed: {error}");
+    match error {
+        HttpError::CertificateMismatch => tr(failure_text::ANOTHER_PC_ANSWERS).into(),
+        HttpError::NotPaired => tr(NOT_PAIRED).into(),
+        HttpError::Status { code, message } => failure_text::refused_text(*code, message),
+        _ => failure_text::unreachable_text().into(),
+    }
+}
+
+fn verify_identity(server_id: &str, info: &ServerInfo) -> Result<(), String> {
+    if server_id.is_empty() || info.unique_id != server_id {
+        return Err(tr("A different PC answered at this address.").into());
+    }
+    if !info.paired {
+        return Err(tr(NOT_PAIRED).into());
+    }
+    Ok(())
+}
+
+/// How often the network is asked again while no PC is known, as on the desktop
+/// (`SEARCH_AGAIN_AFTER` in `desktop/src/hosts/poll.rs`): the search itself asks ever more rarely,
+/// and a PC whose streaming app started a minute later would wait for nothing.
+const SEARCH_AGAIN_AFTER: Duration = Duration::from_secs(20);
+
+/// The search for PCs on the network.
+#[derive(Default)]
+struct Search {
+    daemon: Option<mdns_sd::ServiceDaemon>,
+    /// When the network was last asked; None while no search runs.
+    asked: Option<Instant>,
+    /// A PC was known since the player last searched: one the player then removes doesn't come
+    /// back by itself.
+    answered: bool,
+}
+
+impl Search {
+    /// Whether to ask the network again at `now`, with the list of PCs `empty` or not.
+    fn due(&mut self, empty: bool, now: Instant) -> bool {
+        self.answered |= !empty;
+        !self.answered
+            && self
+                .asked
+                .is_some_and(|at| now.saturating_duration_since(at) >= SEARCH_AGAIN_AFTER)
+    }
+
+    /// The network was asked at `now`, or could not be (`started` false): no search runs then.
+    fn asked(&mut self, started: bool, now: Instant) {
+        self.asked = started.then_some(now);
+    }
 }
 
 pub struct Hosts {
     manager: HostManager,
     events: Sender<Event>,
-    _mdns: Option<mdns_sd::ServiceDaemon>,
-    adding: Arc<Mutex<HashSet<String>>>,
+    search: Search,
+    adding: Arc<Mutex<HashSet<EndpointSlot>>>,
     /// The PCs being read again on a worker, and whether another read was asked for meanwhile.
     refreshing: Arc<Mutex<HashMap<String, bool>>>,
     covers: Sender<CoverJob>,
@@ -80,56 +202,35 @@ impl Hosts {
         let mut hosts = Self {
             manager,
             events,
-            _mdns: None,
+            search: Search::default(),
             adding: Arc::new(Mutex::new(HashSet::new())),
             refreshing: Arc::new(Mutex::new(HashMap::new())),
             covers,
         };
-        hosts._mdns = hosts.start_discovery();
+        hosts.search_again();
         Ok(hosts)
-    }
-
-    fn reach(&self, uuid: &str) -> Option<Reach> {
-        let s = self.manager.get_snapshot(uuid)?;
-        let shared = &s.entry.shared;
-        let (address, http_port) = match &s.active_endpoint {
-            Some(e) => (e.address.clone(), e.port),
-            None => (shared.address.clone(), shared.http_port),
-        };
-        let https_port = s
-            .server_info
-            .as_ref()
-            .map_or(shared.https_port, |i| i.https_port);
-        Some(Reach {
-            address,
-            http_port: if http_port == 0 {
-                DEFAULT_HTTP_PORT
-            } else {
-                http_port
-            },
-            https_port,
-            cert_der: s.entry.server_certificate_der(),
-        })
     }
 
     /// A client for one request to `uuid`, pinned to its certificate once paired.
     pub fn client(&self, uuid: &str) -> Result<HostClient, String> {
-        let reach = self.reach(uuid).ok_or("This PC is no longer known.")?;
-        let (client, _) = self
-            .manager
-            .pool()
-            .take(
-                &reach.address,
-                reach.http_port,
-                reach.https_port,
-                reach.cert_der.as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(client)
+        self.selected_client(uuid).map(|selected| selected.client)
     }
 
-    pub fn address(&self, uuid: &str) -> Option<String> {
-        self.reach(uuid).map(|r| r.address)
+    pub fn selected_client(&self, uuid: &str) -> Result<SelectedClient, String> {
+        let reach = self
+            .manager
+            .get_snapshot(uuid)
+            .ok_or(tr("This PC is no longer in your list."))?;
+        Ok(SelectedClient {
+            client: request_client(&self.manager, &reach)?,
+            server_id: reach.entry.server_id().to_owned(),
+        })
+    }
+
+    pub fn endpoint(&self, uuid: &str) -> Option<EndpointSlot> {
+        self.manager
+            .get_snapshot(uuid)
+            .map(|s| s.request_endpoint())
     }
 
     /// Parks or resumes the background serverinfo polls. Paused while a stream is
@@ -167,14 +268,50 @@ impl Hosts {
         });
     }
 
-    fn start_discovery(&self) -> Option<mdns_sd::ServiceDaemon> {
-        let daemon = mdns_sd::ServiceDaemon::new()
-            .map_err(|e| logf!("mdns: {e}"))
-            .ok()?;
-        let receiver = daemon
-            .browse(MDNS_SERVICE)
-            .map_err(|e| logf!("mdns browse: {e}"))
-            .ok()?;
+    /// Whether the network is being searched for PCs.
+    pub fn searching(&self) -> bool {
+        self.search.asked.is_some()
+    }
+
+    /// Looks for PCs on the network from the start: also when a search runs that found nothing, or
+    /// none could start (the network was not up yet). True when it runs now.
+    pub fn search_again(&mut self) -> bool {
+        self.search.answered = false;
+        self.ask_network()
+    }
+
+    /// While no PC is known (`empty`), asks the network again every [`SEARCH_AGAIN_AFTER`].
+    pub fn keep_searching(&mut self, empty: bool, now: Instant) {
+        if self.search.due(empty, now) {
+            self.ask_network();
+        }
+    }
+
+    fn ask_network(&mut self) -> bool {
+        let started = self.browse().is_some();
+        self.search.asked(started, Instant::now());
+        started
+    }
+
+    /// Asks the network for its PCs now. A browse for the same service takes the place of the one
+    /// before it in the daemon, whose thread then ends, and starts over at one query a second.
+    fn browse(&mut self) -> Option<()> {
+        let daemon = match self.search.daemon.take() {
+            Some(daemon) => daemon,
+            None => mdns_sd::ServiceDaemon::new()
+                .map_err(|e| logf!("mdns: {e}"))
+                .ok()?,
+        };
+        let receiver = match daemon.browse(MDNS_SERVICE) {
+            Ok(receiver) => receiver,
+            Err(e) => {
+                logf!("mdns browse: {e}");
+                // The next search starts with a daemon of its own.
+                let _ = daemon.shutdown();
+                return None;
+            }
+        };
+        self.search.daemon = Some(daemon);
         let manager = self.manager.clone();
         let adding = self.adding.clone();
         let events = self.events.clone();
@@ -195,19 +332,11 @@ impl Hosts {
                     let Some(address) = addresses.first().map(ToString::to_string) else {
                         continue;
                     };
-                    let known = manager.snapshots().iter().any(|s| {
-                        s.entry.shared.address == address
-                            || s.entry.shared.other_addresses.contains(&address)
-                    });
-                    if known {
-                        continue;
-                    }
-                    let port = service.port;
-                    add_in_background(&manager, &adding, &events, address, port, false);
+                    add_in_background(&manager, &adding, &events, address, service.port, false);
                 }
             })
-            .ok()?;
-        Some(daemon)
+            .map(drop)
+            .ok()
     }
 
     /// Adds a PC by the address the person typed.
@@ -225,30 +354,26 @@ impl Hosts {
 
     pub fn remove(&self, uuid: &str) {
         if let Err(e) = self.manager.remove_computer(uuid) {
-            logf!("remove {uuid}: {e}");
+            save_failed(&self.events, "the removed PC", e);
         }
         send_event(&self.events, Event::HostsChanged);
     }
 
-    /// Pairs with `pin`, which the person types into the PC (Sunshine's PIN page).
-    pub fn pair(&self, uuid: &str, pin: String) {
+    /// Pairs with a PIN the person types into the PC (Sunshine's PIN page), or with the one-time PIN
+    /// and passphrase the PC's web page made.
+    pub fn pair(&self, uuid: &str, secret: PairSecret) {
         let manager = self.manager.clone();
         let events = self.events.clone();
         let uuid = uuid.to_owned();
-        let reach = self.reach(&uuid);
+        let reach = manager.get_snapshot(&uuid);
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
-                let reach = reach.ok_or("This PC is no longer known.")?;
-                let (client, _) = manager
-                    .pool()
-                    .take(&reach.address, reach.http_port, reach.https_port, None)
-                    .map_err(|e| e.to_string())?;
-                let der = execute_pair_checked(&client, &PairSecret::Pin(pin), false, false, &[])
-                    .map_err(pair_failure_text)?;
-                let mut entry = HostEntry::default();
-                entry.set_server_certificate_der(Some(&der));
+                let reach = reach.ok_or(tr("This PC is no longer in your list."))?;
+                let client = request_client(&manager, &reach)?;
+                let der = execute_pair_for_entry(&client, &secret, &reach.entry, false)
+                    .map_err(|kind| pair_failure(kind, client.take_pairing_refusal()))?;
                 manager
-                    .set_server_certificate_pem(&uuid, entry.shared.server_certificate.as_deref())
+                    .save_pairing(&reach, &der)
                     .map_err(|e| e.to_string())?;
                 manager.poll_host(&uuid, true);
                 Ok(())
@@ -263,17 +388,13 @@ impl Hosts {
     pub fn load_apps(&self, uuid: &str) {
         let events = self.events.clone();
         let uuid = uuid.to_owned();
-        let client = self.client(&uuid);
+        let client = self.selected_client(&uuid);
         std::thread::spawn(move || {
             let result = (|| -> Result<(Vec<App>, Box<ServerInfo>), String> {
-                let client = client?;
-                let info = client.server_info_https().map_err(|e| e.to_string())?;
-                if !info.paired {
-                    return Err("This TV is no longer paired with the PC. Pair it again.".into());
-                }
+                let (client, info) = client?.verify()?;
                 let mut apps = client
                     .app_list(&info.capabilities)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| request_text(&e))?;
                 apps.retain(|a| a.id > 0 || !a.uuid.is_empty());
                 Ok((apps, Box::new(info)))
             })();
@@ -346,9 +467,22 @@ impl Hosts {
         self.manager.snapshots()
     }
 
-    /// Takes in what another writer saved to `hosts.json` (per-PC settings from the interface).
-    pub fn reload(&self) {
-        self.manager.reload_from_store();
+    /// Runs `save`, the interface's change to `hosts.json` (per-PC settings), and takes it in. No
+    /// poll writes the file in between.
+    pub fn save_and_reload(
+        &self,
+        save: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.manager.save_and_reload(save)
+    }
+
+    /// Keeps the interface's change for this run when it could not be saved: the next poll would
+    /// bring back what the engine knew before.
+    pub fn keep_unsaved(&self, records: &[HostRecord]) {
+        for pc in records {
+            self.manager
+                .keep_unsaved(&pc.unique_id, &pc.quit_on_leave, &pc.own_wake_macs);
+        }
     }
 
     pub fn rename(&self, uuid: &str, alias: &str) {
@@ -357,7 +491,25 @@ impl Hosts {
             .manager
             .rename_computer(uuid, (!alias.is_empty()).then_some(alias))
         {
-            logf!("rename {uuid}: {e}");
+            not_changed(&self.events, NAME_KEPT, &e);
+        }
+        send_event(&self.events, Event::HostsChanged);
+    }
+
+    /// Keeps to one of the PC's addresses, or with `None` to whichever answers. The host manager
+    /// keeps the choice: `hosts.json` alone would lose it at the next poll.
+    pub fn pin_address(&self, uuid: &str, address: Option<&str>) {
+        let Some(pc) = self.manager.get_snapshot(uuid) else {
+            return;
+        };
+        let endpoint = address.and_then(|address| pinned_slot(&pc.entry, address));
+        match self.manager.pin_address(uuid, endpoint) {
+            Ok(true) => self.refresh(uuid),
+            Ok(false) => {
+                let text = tr("Another PC uses this address now, so it was not chosen.");
+                send_event(&self.events, Event::Toast(text.into()));
+            }
+            Err(e) => not_changed(&self.events, ADDRESS_KEPT, &e),
         }
         send_event(&self.events, Event::HostsChanged);
     }
@@ -375,7 +527,7 @@ impl Hosts {
                 logf!("unpair {uuid}: {e:?}");
             }
             if let Err(e) = manager.forget_certificate(&uuid) {
-                logf!("forget certificate {uuid}: {e}");
+                save_failed(&events, "the unpaired PC", e);
             }
             manager.poll_host(&uuid, true);
             send_event(&events, Event::HostsChanged);
@@ -393,7 +545,8 @@ impl Hosts {
         });
     }
 
-    pub fn wake(&self, uuid: &str) {
+    /// Sends the PC's wake packets on a worker, for wake `run` of the interface's PC `host`.
+    pub fn wake(&self, uuid: &str, host: u64, run: u64) {
         let Some(s) = self.manager.get_snapshot(uuid) else {
             return;
         };
@@ -401,7 +554,7 @@ impl Hosts {
         let events = self.events.clone();
         std::thread::spawn(move || {
             let endpoints = vec![(shared.address.clone(), shared.http_port)];
-            let host = nightjar_core::wol::WakeHost {
+            let target = nightjar_core::wol::WakeHost {
                 mac: shared.mac.as_deref(),
                 endpoints: &endpoints,
                 wake_macs: &shared.wake_macs,
@@ -413,9 +566,9 @@ impl Hosts {
                 broadcasts: local_broadcasts(),
                 ..Default::default()
             };
-            let result = nightjar_core::wol::plan(&host, &links)
+            let result = nightjar_core::wol::plan(&target, &links)
                 .and_then(|plan| nightjar_core::wol::send_udp(&plan));
-            send_event(&events, Event::Woke { result });
+            send_event(&events, Event::Woke { host, run, result });
         });
     }
 
@@ -424,49 +577,123 @@ impl Hosts {
     }
 }
 
+/// `address` with the port the PC answers on there.
+fn pinned_slot(entry: &HostEntry, address: &str) -> Option<EndpointSlot> {
+    let slots = entry.slots();
+    [slots.local, slots.manual, slots.remote, slots.ipv6]
+        .into_iter()
+        .flatten()
+        .find(|slot| slot.address == address)
+        .or_else(|| {
+            let port = match entry.shared.http_port {
+                0 => DEFAULT_HTTP_PORT,
+                port => port,
+            };
+            EndpointSlot::new(address, port)
+        })
+}
+
+/// The host manager takes a new name or address only once it is saved, so the old one stays.
+const NAME_KEPT: &str =
+    en("The PC’s name was not changed: it could not be saved. The storage may be full.");
+const ADDRESS_KEPT: &str =
+    en("The PC’s address was not changed: it could not be saved. The storage may be full.");
+
+/// Says every time that a change was not made; [`save_failed`] is for ones that apply unsaved.
+fn not_changed(events: &Sender<Event>, text: &'static str, error: &std::io::Error) {
+    logf!("{text} {error}");
+    send_event(events, Event::Toast(tr(text).into()));
+}
+
+fn save_failed(events: &Sender<Event>, what: &'static str, error: std::io::Error) {
+    send_event(events, Event::SaveFailed { what, error });
+}
+
+// A retained alternate can now belong to another service. Let the manager probe it.
+fn reserve_add(
+    adding: &Mutex<HashSet<EndpointSlot>>,
+    address: String,
+    port: u16,
+    mut known: impl Iterator<Item = EndpointSlot>,
+) -> Option<EndpointSlot> {
+    let endpoint = EndpointSlot {
+        address,
+        port: if port == 0 { DEFAULT_HTTP_PORT } else { port },
+    };
+    if known.any(|current| current == endpoint) {
+        return None;
+    }
+    adding
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(endpoint.clone())
+        .then_some(endpoint)
+}
+
+/// A typed address that a saved PC cannot be matched with still answered.
+fn add_failure_text(why: LinkAddOutcome) -> String {
+    match why {
+        LinkAddOutcome::CertificateMismatch => tr(words::ANOTHER_PC_ANSWERS).to_owned(),
+        LinkAddOutcome::Added | LinkAddOutcome::Unreachable => {
+            failure_text::no_pc_there_text().to_owned()
+        }
+    }
+}
+
 fn add_in_background(
     manager: &HostManager,
-    adding: &Arc<Mutex<HashSet<String>>>,
+    adding: &Arc<Mutex<HashSet<EndpointSlot>>>,
     events: &Sender<Event>,
     address: String,
     port: u16,
     manual: bool,
 ) {
-    if !adding
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(address.clone())
-    {
+    let known = if manual {
+        Vec::new()
+    } else {
+        manager.snapshots()
+    };
+    let current = known.iter().map(HostSnapshot::request_endpoint);
+    let Some(endpoint) = reserve_add(adding, address, port, current) else {
         return;
-    }
+    };
     let manager = manager.clone();
     let adding = adding.clone();
     let events = events.clone();
     std::thread::spawn(move || {
         let mut entry = HostEntry::default();
+        let address = &endpoint.address;
         entry.shared.address = address.clone();
-        entry.shared.http_port = if port == 0 { DEFAULT_HTTP_PORT } else { port };
+        entry.shared.http_port = endpoint.port;
         entry.shared.manual = manual;
-        let added = manager.add_computer_blocking(entry);
+        let added = if manual {
+            manager.add_typed_computer(entry)
+        } else {
+            manager
+                .discover_computer(entry)
+                .ok_or(LinkAddOutcome::Unreachable)
+        };
         adding
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&address);
+            .remove(&endpoint);
         logf!(
             "add {address}: {}",
-            if added.is_some() {
-                "found"
-            } else {
-                "no answer"
+            match &added {
+                Ok(_) => "found",
+                Err(LinkAddOutcome::CertificateMismatch) => "answers as another PC",
+                Err(_) => "no answer",
             }
         );
         if manual {
             let result = added
-                .map(|s| s.entry.shared.name)
-                .ok_or_else(|| {
-                    format!("No PC answered at {address}. Check that Sunshine (or another Moonlight host) runs on it and that the address is right.")
-                });
-            send_event(&events, Event::Added { result });
+                .map(|s| AddedPc {
+                    uuid: s.entry.shared.unique_id,
+                    name: s.entry.shared.name,
+                })
+                .map_err(add_failure_text);
+            let address = typed_address(&endpoint);
+            send_event(&events, Event::Added { address, result });
         }
         send_event(&events, Event::HostsChanged);
     });
@@ -492,7 +719,7 @@ fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
                 }
                 let mut wrote_cache = false;
                 let cover = match std::fs::read(&file) {
-                    Ok(cached) if cached.is_empty() => CoverOutcome::Missing,
+                    Ok(cached) if cached == NO_COVER => CoverOutcome::Missing,
                     Ok(cached) => match image::load_from_memory(&cached) {
                         Ok(img) => CoverOutcome::Ready(img.to_rgba8()),
                         Err(_) => {
@@ -502,7 +729,7 @@ fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
                     },
                     Err(_) => match job.client.as_ref().map(|c| c.box_art(job.app_id)) {
                         Ok(Ok(bytes)) if nightjar_core::http::is_placeholder_box_art(&bytes) => {
-                            if std::fs::write(&file, b"").is_ok() {
+                            if std::fs::write(&file, NO_COVER).is_ok() {
                                 let freed = remove_stale_cover_versions(&dir, job.app_id, &file);
                                 cache_bytes = cache_bytes.saturating_sub(freed);
                                 wrote_cache = true;
@@ -662,12 +889,23 @@ fn prune_cover_disk_cache(root: &Path, budget: u64) -> u64 {
 
 /// A cover from the PC (PNG or JPEG) at a little over the size a tile draws it.
 fn thumbnail(bytes: &[u8]) -> Option<image::RgbaImage> {
-    Some(
-        image::load_from_memory(bytes)
-            .ok()?
-            .thumbnail(360, 480)
-            .to_rgba8(),
-    )
+    thumbnail_within(bytes, COVER_DECODE_BYTES)
+}
+
+fn thumbnail_within(bytes: &[u8], most: u64) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(most);
+    limits.max_image_width = Some(COVER_MOST_SIDE);
+    limits.max_image_height = Some(COVER_MOST_SIDE);
+    reader.limits(limits);
+    let cover = reader
+        .decode()
+        .map_err(|e| logf!("a cover could not be decoded: {e}"))
+        .ok()?;
+    Some(cover.thumbnail(360, 480).to_rgba8())
 }
 
 /// A file name from a PC's id or an art version.
@@ -695,29 +933,36 @@ fn split_port(text: &str) -> (String, u16) {
     (text.to_owned(), DEFAULT_HTTP_PORT)
 }
 
-fn pair_failure_text(kind: PairFailureKind) -> String {
-    match kind {
-        PairFailureKind::PinWrong
-        | PairFailureKind::OneTimePinWrong
-        | PairFailureKind::LinkPinWrong => {
-            "The PIN did not match. Start pairing again and type the PIN shown on the TV.".into()
-        }
-        PairFailureKind::AlreadyInProgress => {
-            "The PC is pairing with another device. Try again in a moment.".into()
-        }
-        PairFailureKind::InGame => {
-            "The PC is streaming a game. Quit it on the PC, then pair.".into()
-        }
-        PairFailureKind::Network => "The PC could not be reached while pairing.".into(),
-        PairFailureKind::ServerUnverified => "The PC's answer could not be verified.".into(),
-        PairFailureKind::Declined | PairFailureKind::Refused => {
-            "The PC refused to pair. Allow new devices in the host's settings, then try again."
-                .into()
-        }
-        PairFailureKind::LinkCertMismatch | PairFailureKind::Failed => {
-            "Pairing failed. Try again; if it keeps failing, restart the host on the PC.".into()
-        }
+/// The address as it was typed, for the field it goes back to.
+fn typed_address(endpoint: &EndpointSlot) -> String {
+    if endpoint.port == DEFAULT_HTTP_PORT {
+        endpoint.address.clone()
+    } else {
+        format!("{}:{}", endpoint.address, endpoint.port)
     }
+}
+
+/// Why the pairing failed, with the PC's own `said` reason where it gives a better one.
+fn pair_failure(kind: PairFailureKind, said: Option<String>) -> String {
+    words::pair_failure_text(pair_failure_advice(kind), kind, said)
+}
+
+/// The desktop's words for a failed pairing. The TV shows a PIN and never reads a link, so a PC
+/// with another certificate is one that failed its identity check.
+fn pair_failure_advice(kind: PairFailureKind) -> &'static str {
+    tr(match kind {
+        PairFailureKind::PinWrong | PairFailureKind::LinkPinWrong => words::PAIR_PIN_WRONG,
+        PairFailureKind::OneTimePinWrong => words::PAIR_OTP_PIN_WRONG,
+        PairFailureKind::AlreadyInProgress => words::PAIR_IN_PROGRESS,
+        PairFailureKind::InGame => words::PAIR_IN_GAME,
+        PairFailureKind::Network => words::PAIR_NETWORK,
+        PairFailureKind::ServerUnverified | PairFailureKind::LinkCertMismatch => {
+            words::PAIR_UNVERIFIED
+        }
+        PairFailureKind::Declined | PairFailureKind::Refused | PairFailureKind::Failed => {
+            words::PAIR_DECLINED
+        }
+    })
 }
 
 /// Each IPv4 adapter's broadcast address, for Wake-on-LAN.
@@ -753,6 +998,248 @@ fn local_broadcasts() -> std::collections::BTreeSet<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_address_of_a_pc_that_no_longer_matches_does_not_read_as_no_answer() {
+        assert_eq!(
+            add_failure_text(LinkAddOutcome::CertificateMismatch),
+            tr(words::ANOTHER_PC_ANSWERS)
+        );
+        assert_eq!(
+            add_failure_text(LinkAddOutcome::Unreachable),
+            failure_text::no_pc_there_text()
+        );
+    }
+
+    #[test]
+    fn a_pc_that_refuses_to_pair_says_why() {
+        let quote = |reason: &str| format!("The PC says: “{reason}”");
+        let refused = PairFailureKind::Refused;
+        // What happened and what to do: the PC's reason stands alone.
+        let whole = "Pairing is turned off on this PC. Turn it on under Devices, then try again.";
+        assert_eq!(pair_failure(refused, Some(whole.into())), quote(whole));
+        // Only what happened: Nightjar's advice comes first.
+        let short = "Pairing is disabled";
+        assert_eq!(
+            pair_failure(refused, Some(short.into())),
+            format!("{}\n\n{}", words::PAIR_DECLINED, quote(short))
+        );
+        // No reason, or one for something Nightjar knows better.
+        assert_eq!(pair_failure(refused, None), words::PAIR_DECLINED);
+        assert_eq!(
+            pair_failure(PairFailureKind::PinWrong, Some(whole.into())),
+            words::PAIR_PIN_WRONG
+        );
+        assert_eq!(
+            pair_failure(PairFailureKind::OneTimePinWrong, None),
+            words::PAIR_OTP_PIN_WRONG
+        );
+        // The TV reads no link: another certificate is a PC that failed its identity check.
+        assert_eq!(
+            pair_failure(PairFailureKind::LinkCertMismatch, Some(whole.into())),
+            words::PAIR_UNVERIFIED
+        );
+    }
+
+    #[test]
+    fn apps_and_launch_require_the_exact_server_id_and_pair_status() {
+        let mut info = ServerInfo::parse(
+            r#"<root status_code="200"><uniqueid>pc</uniqueid><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#,
+            DEFAULT_HTTP_PORT,
+        ).unwrap();
+        assert!(verify_identity("pc", &info).is_ok());
+        assert!(verify_identity("pc#48989", &info).is_err());
+        assert!(verify_identity("PC", &info).is_err());
+        info.paired = false;
+        // The failure card reads these words and offers Pair.
+        assert_eq!(
+            verify_identity("pc", &info).unwrap_err(),
+            "This PC is not paired."
+        );
+    }
+
+    #[test]
+    fn the_network_is_asked_again_only_until_a_first_pc_is_known() {
+        let start = Instant::now();
+        let due = start + SEARCH_AGAIN_AFTER;
+        let early = due - Duration::from_millis(1);
+        let mut search = Search::default();
+        assert!(!search.due(true, due), "no search runs");
+        search.asked(true, start);
+        assert!(!search.due(true, early));
+        assert!(search.due(true, due));
+        // Asked again: the next one waits as long.
+        search.asked(true, due);
+        assert!(!search.due(true, due));
+        // One that cannot start is not running: the pages offer Search again.
+        search.asked(false, due);
+        assert!(search.asked.is_none());
+        // A PC came, and the player removed it: it stays removed.
+        search.asked(true, start);
+        assert!(!search.due(false, early));
+        assert!(!search.due(true, due));
+    }
+
+    #[test]
+    fn a_name_or_address_that_was_not_saved_is_said_every_time() {
+        let dir = std::env::temp_dir().join(format!("nightjar-webos-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let (events, said) = std::sync::mpsc::channel();
+        let hosts = Hosts {
+            manager: HostManager::open(&dir, None).expect("open"),
+            events,
+            search: Search::default(),
+            adding: Arc::default(),
+            refreshing: Arc::default(),
+            covers: std::sync::mpsc::channel().0,
+        };
+        let mut entry = HostEntry::default();
+        entry.shared.unique_id = "pc".into();
+        entry.shared.name = "Gaming PC".into();
+        entry.local_endpoint = EndpointSlot::new("192.0.2.5", 47989);
+        entry.sync_shared_from_slots();
+        hosts.manager.upsert_tuple(entry);
+        // A folder in the file's place: writing it fails.
+        std::fs::create_dir(dir.join("host_meta.json")).expect("block the file");
+        for _ in 0..2 {
+            hosts.rename("pc", "Den");
+            hosts.pin_address("pc", Some("192.0.2.5"));
+        }
+        let toasts: Vec<String> = said
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Toast(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(toasts, [NAME_KEPT, ADDRESS_KEPT, NAME_KEPT, ADDRESS_KEPT]);
+        let pc = hosts.manager.get_snapshot("pc").expect("known");
+        assert_eq!((pc.alias, pc.pinned_endpoint), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_that_could_not_be_saved_outlives_the_next_poll() {
+        let dir =
+            std::env::temp_dir().join(format!("nightjar-webos-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let hosts = Hosts {
+            manager: HostManager::open(&dir, None).expect("open"),
+            events: std::sync::mpsc::channel().0,
+            search: Search::default(),
+            adding: Arc::default(),
+            refreshing: Arc::default(),
+            covers: std::sync::mpsc::channel().0,
+        };
+        let mut entry = HostEntry::default();
+        entry.shared.unique_id = "pc".into();
+        entry.local_endpoint = EndpointSlot::new("192.0.2.5", 47989);
+        entry.sync_shared_from_slots();
+        hosts.manager.upsert_tuple(entry.clone());
+
+        // The interface takes the PC from the engine after each poll (`App::sync_model`).
+        let shown = |mut pc: HostRecord| {
+            pc.apply_shared_fields(&hosts.snapshots()[0].entry.shared);
+            pc
+        };
+        let mut pc = shown(HostRecord::default());
+        for on in [true, false] {
+            pc.set_quit_on_leave("game", 7, on);
+            pc.own_wake_macs = if on {
+                vec!["aa:bb:cc:dd:ee:ff".into()]
+            } else {
+                Vec::new()
+            };
+            let full = || Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            assert!(hosts.save_and_reload(full).is_err());
+            hosts.keep_unsaved(std::slice::from_ref(&pc));
+            // Finding the PC again changes neither.
+            hosts.manager.upsert_tuple(entry.clone());
+            let later = shown(pc.clone());
+            assert_eq!(later.quits_on_leave("game", 7), on);
+            assert_eq!(later.own_wake_macs, pc.own_wake_macs);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cover_is_decoded_only_within_its_memory_limit() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(600, 800)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode");
+        let png = png.into_inner();
+        let size = thumbnail(&png).expect("a usual cover").dimensions();
+        assert_eq!(size, (360, 480));
+        assert!(thumbnail_within(&png, 600 * 800 * 4 - 1).is_none());
+        let wide = |width| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(width, 16)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .expect("encode");
+            png.into_inner()
+        };
+        assert!(thumbnail(&wide(COVER_MOST_SIDE)).is_some());
+        assert!(thumbnail(&wide(COVER_MOST_SIDE + 1)).is_none());
+        // What a power cut leaves is no cover, and not the mark for a game without one either.
+        assert!(thumbnail(b"").is_none());
+        assert!(!NO_COVER.is_empty() && thumbnail(NO_COVER).is_none());
+    }
+
+    #[test]
+    fn a_chosen_address_keeps_the_port_the_pc_answers_on_there() {
+        let mut entry = HostEntry {
+            local_endpoint: EndpointSlot::new("192.0.2.5", 47989),
+            remote_endpoint: EndpointSlot::new("198.51.100.7", 48989),
+            ..Default::default()
+        };
+        entry.sync_shared_from_slots();
+        for (address, port) in [
+            ("192.0.2.5", 47989),
+            ("198.51.100.7", 48989),
+            // Only listed as another address: the PC's usual port.
+            ("192.0.2.9", 47989),
+        ] {
+            assert_eq!(
+                pinned_slot(&entry, address),
+                EndpointSlot::new(address, port)
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_that_nobody_answered_goes_back_as_it_was_typed() {
+        for typed in ["192.168.1.5", "192.168.1.5:48989", "gaming-pc", "fe80::1"] {
+            let (address, port) = split_port(typed);
+            assert_eq!(typed_address(&EndpointSlot { address, port }), typed);
+        }
+    }
+
+    #[test]
+    fn discovery_rechecks_stale_manual_ports_but_deduplicates_current_and_pending() {
+        let address = "192.0.2.1";
+        let local = EndpointSlot::new(address, DEFAULT_HTTP_PORT).unwrap();
+        let manual = EndpointSlot::new(address, 48989).unwrap();
+        let pending = Mutex::new(HashSet::new());
+        let discover = |port, active: &EndpointSlot| {
+            reserve_add(
+                &pending,
+                address.into(),
+                port,
+                std::iter::once(active.clone()),
+            )
+        };
+        assert!(discover(0, &local).is_none());
+        assert!(discover(48989, &manual).is_none());
+        let first = discover(48989, &local).unwrap();
+        assert!(discover(48989, &local).is_none());
+        assert!(discover(49989, &local).is_some());
+        pending.lock().unwrap().remove(&first);
+        assert!(discover(49989, &local).is_none());
+        assert!(discover(48989, &local).is_some());
+    }
 
     #[test]
     fn remove_stale_cover_versions_keeps_current_and_other_apps() {

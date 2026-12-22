@@ -54,9 +54,14 @@ public class GameRecoveryHandoffTest {
             Game game = establishedGame();
             placeWindow(game, window[0], window[1], window[2]);
             StartOrder order = new StartOrder(game);
+            // Half the windows go back to a stream that showed video, half try a failed start again.
+            game.getIntent().putExtra("RecoveryVideoShown", window[1]);
+            if (!window[1]) ReflectionHelpers.setField(game.decoderRenderer, "lastVideoFrameTimeMs", 0L);
             try {
                 game.streamRecovery.reconnectStream();
-                assertHandOff("Reconnect, " + condition, game, order, awaitStartedActivity(game), window[3]);
+                Intent next = awaitStartedActivity(game);
+                assertEquals(condition, window[1], next.getBooleanExtra("Reconnect", false));
+                assertHandOff("Reconnect, " + condition, game, order, next, window[3]);
             } finally {
                 order.close();
                 cleanupRecovery(game);
@@ -170,11 +175,57 @@ public class GameRecoveryHandoffTest {
             assertEquals(73, retry.getIntExtra(Game.EXTRA_APP_ID, 0));
             assertEquals("captured-game", retry.getStringExtra(Game.EXTRA_APP_UUID));
             assertEquals(1, retry.getIntExtra("RecoveryAttempts", 0));
+            assertTrue("its connecting screen is a reconnect's", retry.getBooleanExtra("Reconnect", false));
             assertTrue(checks.get() >= 3);
         } finally {
             routed.set(true);
             cleanupRecovery(game);
         }
+    }
+
+    // A silent PC is named as such; only a missing route blames the network, and then stays.
+    @Test public void aReconnectNamesThePcWhileOnlyThePcIsSilent() throws Exception {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(10));
+        Game game = establishedGame();
+        AtomicInteger checks = new AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<String> problem =
+                new java.util.concurrent.atomic.AtomicReference<>(NightjarJni.ROUTE_SILENT);
+        Game.RouteProbe probe = (host, port) -> {
+            // Counted first, so that every check counted after a change already sees it.
+            checks.incrementAndGet();
+            return problem.get();
+        };
+        ReflectionHelpers.setField(game.streamRecovery, "routeProbe", probe);
+        ReflectionHelpers.setField(game, "notificationOverlayView", new android.widget.TextView(game));
+        game.setIntent(new Intent().putExtra(Game.EXTRA_HOST, "pc.test"));
+        try {
+            game.streamNetworkLost();
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            game.streamNetworkReturned(MoonBridge.NETWORK_CANNOT_CONTINUE, false);
+            assertEquals(game.getString(R.string.party_audio_waiting), wordAfterTwoChecks(game, checks));
+            problem.set("ENETUNREACH (no address yet)");
+            assertEquals(game.getString(R.string.open_play_waiting_network), wordAfterTwoChecks(game, checks));
+            problem.set(NightjarJni.ROUTE_SILENT);
+            assertEquals(game.getString(R.string.open_play_waiting_network), wordAfterTwoChecks(game, checks));
+            problem.set(null);
+            assertEquals("pc.test", awaitStartedActivity(game).getStringExtra(Game.EXTRA_HOST));
+        } finally {
+            problem.set(null);
+            cleanupRecovery(game);
+        }
+    }
+
+    /** The connecting screen's word once the second route check from now began: the first one's word is posted. */
+    private static String wordAfterTwoChecks(Game game, AtomicInteger checks) throws InterruptedException {
+        int from = checks.get();
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(HANG_GUARD_MS);
+        while (checks.get() < from + 2) {
+            if (System.nanoTime() > deadline) fail("the recovery stopped checking the route");
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            Thread.sleep(5);
+        }
+        org.robolectric.shadows.ShadowLooper.idleMainLooper();
+        return game.spinner.dialog().<android.widget.TextView>findViewById(R.id.conn_word).getText().toString();
     }
 
     @Test
@@ -320,6 +371,20 @@ public class GameRecoveryHandoffTest {
         assertNotNull(NightjarJni.routeProblem("invalid.invalid.", 47989));
         try (java.net.ServerSocket listener = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
             assertNull(NightjarJni.routeProblem("127.0.0.1", listener.getLocalPort()));
+        }
+    }
+
+    // A started stream asks in the background whether the PC answers a route check here.
+    @Test public void aStartedStreamChecksTheRouteToItsPc() throws Exception {
+        Game game = establishedGame();
+        try (java.net.ServerSocket listener = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            listener.setSoTimeout(10_000);
+            game.setIntent(new Intent().putExtra(Game.EXTRA_HOST, listener.getInetAddress().getHostAddress())
+                    .putExtra(Game.EXTRA_PORT, listener.getLocalPort()));
+            game.streamRecovery.onStreamConnected(android.os.SystemClock.elapsedRealtime());
+            listener.accept().close();
+        } finally {
+            cleanupRecovery(game);
         }
     }
 

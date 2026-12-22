@@ -2,7 +2,9 @@
 //! starts fullscreen without a border, hides the pointer while a controller is in use, and asks
 //! gamescope's swapchain for HDR (scRGB, else HDR10 as PQ) instead of the window's HDR state,
 //! which SDL cannot read there. A desktop's launcher takes the Window setting's mode instead.
-//! Everything here is pure, so the tests need no gamescope.
+//! Everything here is pure, so the tests need no gamescope. Only [`overlay`] asks the X server.
+
+pub mod overlay;
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
@@ -569,12 +571,14 @@ pub fn describe_levels(white: f32, headroom: f32, drawn: Option<f32>) -> String 
 
 /// An HDR stream asked for where the output is SDR: outside gamescope the launcher refuses it as
 /// before (the desktop can turn HDR on); under gamescope the stream plays in SDR with a note,
-/// so a controller-only session never ends at a dialog it cannot fix.
-pub fn hdr_stream(asked: bool, output_hdr: bool, gamescope: bool) -> HdrStream {
+/// so a controller-only session never ends at a dialog it cannot fix. So does HDR at Auto
+/// straight to the display (`kms_auto`, 2026-12-22), where no desktop can turn HDR on; HDR
+/// turned on by hand is still refused there, with the reason.
+pub fn hdr_stream(asked: bool, output_hdr: bool, gamescope: bool, kms_auto: bool) -> HdrStream {
     match (asked, output_hdr) {
         (false, _) => HdrStream::Sdr,
         (true, true) => HdrStream::Hdr,
-        (true, false) if gamescope => HdrStream::SdrWithNote,
+        (true, false) if gamescope || kms_auto => HdrStream::SdrWithNote,
         (true, false) => HdrStream::Refuse,
     }
 }

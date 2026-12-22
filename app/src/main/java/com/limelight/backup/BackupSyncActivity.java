@@ -2,12 +2,14 @@
  * Settings activity for password-encrypted full-client backups, pre-apply restore diff previews,
  * and Storage Access Framework (SAF) cloud-folder sync.
  *
+ * 2026-12-21: Added document and paired PC transfer of named touch presets for Nightjar.
  * Adapted in workflow from Moonlight V+ (https://github.com/qiin2333/moonlight-vplus,
  * BACKUP_AND_MIGRATION_EN.md, GPL-3.0).
  */
 package com.limelight.backup;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.net.Uri;
@@ -27,6 +29,10 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.input.pad.PadNamedPresets;
+import com.limelight.files.FileTransferEngine;
+import com.limelight.nativeapi.JniNativeApiTransport;
+import com.limelight.pin.PinGate;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.NightjarActivity;
 import com.limelight.ui.StageView;
@@ -36,9 +42,11 @@ import com.limelight.utils.UiHelper;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 
 /**
  * Provides encrypted backup export, password-protected restore with a pre-apply diff preview,
@@ -48,10 +56,18 @@ public class BackupSyncActivity extends NightjarActivity {
     private static final int REQ_EXPORT_FILE = 101;
     private static final int REQ_RESTORE_FILE = 102;
     private static final int REQ_PICK_FOLDER = 103;
+    private static final int REQ_EXPORT_PRESETS = 104;
+    private static final int REQ_IMPORT_PRESETS = 105;
     private static final int MAX_PREVIEW_KEYS = 8;
+    private static final String PENDING_PRESET = "preset_document";
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private ClientBackupManager manager;
+    /** The encrypted presets or backup a document is being picked for. */
+    private PresetDocument pendingExport;
+    private PresetPcTransfer transfer;
+    private int presetGeneration;
+    private Dialog presetDialog;
     private ClientBackupManager.PreparedRestore pendingRestore;
     private boolean applyingPendingRestore;
     private TextView folderStatusText;
@@ -60,6 +76,9 @@ public class BackupSyncActivity extends NightjarActivity {
     private MaterialButton restoreFolderButton;
     private MaterialButton clearFolderButton;
     private boolean updatingFolderUi;
+    private boolean started;
+    /** What needs the screen in front: the next one to open, or a short message nobody would see. */
+    private Runnable onReturn;
 
     public static void open(Activity from) {
         from.startActivity(new Intent(from, BackupSyncActivity.class));
@@ -70,6 +89,10 @@ public class BackupSyncActivity extends NightjarActivity {
         UiHelper.setLocale(this);
         super.onCreate(savedInstanceState);
         manager = new ClientBackupManager(this);
+        if (savedInstanceState != null) {
+            pendingExport = PresetDocument.restore(this, savedInstanceState.getString(PENDING_PRESET));
+        }
+        ioExecutor.execute(() -> PresetDocument.prune(this));
 
         FrameLayout content = TopAppBar.setUpPage(this, R.string.backup_sync_title, this::finish);
         StageView.behind(this);
@@ -91,13 +114,35 @@ public class BackupSyncActivity extends NightjarActivity {
 
         MaterialButton exportBtn = new MaterialButton(this);
         exportBtn.setText(R.string.backup_export_button);
-        exportBtn.setOnClickListener(v -> launchExportPicker());
+        exportBtn.setOnClickListener(v -> promptExportPassword(exportBtn));
         column.addView(exportBtn, matchWrap(gap));
 
         MaterialButton restoreBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
         restoreBtn.setText(R.string.backup_restore_button);
-        restoreBtn.setOnClickListener(v -> launchRestorePicker());
+        restoreBtn.setOnClickListener(v -> launchRestorePicker(REQ_RESTORE_FILE));
         column.addView(restoreBtn, matchWrap(gap * 2));
+
+        MaterialButton exportPresets = new MaterialButton(this, null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        exportPresets.setText(R.string.touch_presets_export);
+        exportPresets.setOnClickListener(v -> promptPresetExport(exportPresets, false));
+        column.addView(exportPresets, matchWrap(gap));
+
+        MaterialButton importPresets = new MaterialButton(this, null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        importPresets.setText(R.string.touch_presets_import);
+        importPresets.setOnClickListener(v -> launchRestorePicker(REQ_IMPORT_PRESETS));
+        column.addView(importPresets, matchWrap(gap));
+
+        MaterialButton send = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        send.setText(R.string.touch_presets_send_pc);
+        send.setOnClickListener(v -> promptPresetExport(send, true));
+        column.addView(send, matchWrap(gap));
+
+        MaterialButton receive = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        receive.setText(R.string.touch_presets_from_pc);
+        receive.setOnClickListener(v -> startTransfer(PresetDocument.create(this), 0));
+        column.addView(receive, matchWrap(gap * 2));
 
         TextView folderHeader = new TextView(this);
         folderHeader.setText(R.string.backup_folder_section_title);
@@ -163,7 +208,45 @@ public class BackupSyncActivity extends NightjarActivity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        if (pendingExport != null) state.putString(PENDING_PRESET, pendingExport.token);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        started = true;
+        if (transfer != null) transfer.resume();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The PIN screen is on its way over this one: what waits would open above it.
+        if (PinGate.needsPinForApp(this)) return;
+        Runnable next = onReturn;
+        onReturn = null;
+        if (next != null) next.run();
+    }
+
+    // The screen going dark ends neither a prompt nor a transfer: only the search for PCs waits.
+    @Override
+    protected void onStop() {
+        started = false;
+        if (transfer != null) transfer.pause();
+        super.onStop();
+    }
+
+    void whenStarted(Runnable next) {
+        if (started && !PinGate.needsPinForApp(this)) next.run();
+        else onReturn = next;
+    }
+
+    @Override
     protected void onDestroy() {
+        if (transfer != null) transfer.close();
+        if (isFinishing()) discardPendingExport();
         super.onDestroy();
         if (pendingRestore != null && !applyingPendingRestore) {
             pendingRestore.clear();
@@ -222,23 +305,25 @@ public class BackupSyncActivity extends NightjarActivity {
         try {
             startActivityForResult(intent, requestCode);
         } catch (ActivityNotFoundException | SecurityException e) {
+            if (requestCode == REQ_EXPORT_PRESETS || requestCode == REQ_EXPORT_FILE) discardPendingExport();
             Toast.makeText(this, R.string.folders_no_picker, Toast.LENGTH_LONG).show();
         }
     }
 
-    private void launchExportPicker() {
+    private void launchExportPicker(int request) {
+        boolean presets = request == REQ_EXPORT_PRESETS;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType(ClientBackupManager.BACKUP_MIME_TYPE);
-        intent.putExtra(Intent.EXTRA_TITLE, ClientBackupManager.BACKUP_FILENAME);
-        startSafPicker(intent, REQ_EXPORT_FILE);
+        intent.setType(presets ? TouchPresetTransfer.MIME_TYPE : ClientBackupManager.BACKUP_MIME_TYPE);
+        intent.putExtra(Intent.EXTRA_TITLE, presets ? TouchPresetTransfer.FILENAME : ClientBackupManager.BACKUP_FILENAME);
+        startSafPicker(intent, request);
     }
 
-    private void launchRestorePicker() {
+    private void launchRestorePicker(int request) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
-        startSafPicker(intent, REQ_RESTORE_FILE);
+        startSafPicker(intent, request);
     }
 
     private void launchFolderPicker() {
@@ -252,34 +337,201 @@ public class BackupSyncActivity extends NightjarActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_EXPORT_PRESETS || requestCode == REQ_EXPORT_FILE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                PresetDocument document = pendingExport;
+                pendingExport = null;
+                writeExport(data.getData(), document, requestCode == REQ_EXPORT_PRESETS);
+            } else {
+                discardPendingExport();
+            }
+            return;
+        }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
         Uri uri = data.getData();
-        if (requestCode == REQ_EXPORT_FILE) {
-            promptExportPassword(uri);
-        } else if (requestCode == REQ_RESTORE_FILE) {
+        if (requestCode == REQ_RESTORE_FILE) {
             promptRestorePasswordForFile(uri);
+        } else if (requestCode == REQ_IMPORT_PRESETS) {
+            promptPresetUnlock(() -> manager.readEncryptedFromUri(uri));
         } else if (requestCode == REQ_PICK_FOLDER) {
             manager.saveBackupFolder(uri);
             refreshFolderUi();
         }
     }
 
-    private void promptExportPassword(Uri targetUri) {
-        promptSavePasswordDialog(R.string.backup_export_dialog_title, true, (password, includeKeys) ->
-                runIo(() -> {
-                    try {
-                        manager.writeEncryptedToUri(targetUri, password, includeKeys);
-                        // No screen change follows an export: the folder status line says it wrote.
-                        runOnUiThread(() -> folderStatusText.setText(R.string.backup_export_success));
-                    } catch (Exception e) {
-                        LimeLog.warning("Backup export failed: " + e);
-                        runOnUiThread(() -> showError(getString(R.string.backup_export_failed_generic)));
-                    } finally {
-                        Arrays.fill(password, '\0');
-                    }
-                }, () -> Arrays.fill(password, '\0')));
+    // Encrypt first so cancellation or invalid presets never create an empty document.
+    private void promptPresetExport(MaterialButton button, boolean toPc) {
+        if (!PadNamedPresets.hasAny(this)) {
+            showError(getString(R.string.pad_preset_empty));
+            return;
+        }
+        int generation = ++presetGeneration;
+        presetDialog = promptSavePasswordDialog(toPc ? R.string.touch_presets_send_pc : R.string.touch_presets_export,
+                false, (password, ignored) -> {
+            if (generation != presetGeneration) {
+                Arrays.fill(password, '\0');
+                return;
+            }
+            button.setEnabled(false);
+            runIo(() -> {
+                try {
+                    String encrypted = TouchPresetTransfer.export(PadNamedPresets.store(this), password);
+                    PresetDocument document = PresetDocument.create(this);
+                    long bytes = document.write(encrypted);
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed() || generation != presetGeneration) {
+                            document.discard();
+                        } else if (toPc) {
+                            whenStarted(() -> startTransfer(document, bytes));
+                        } else {
+                            pickExport(document, REQ_EXPORT_PRESETS);
+                        }
+                    });
+                } catch (Exception e) {
+                    presetError(generation, e);
+                } finally {
+                    Arrays.fill(password, '\0');
+                    runOnUiThread(() -> button.setEnabled(true));
+                }
+            }, () -> Arrays.fill(password, '\0'));
+        });
+    }
+
+    private void pickExport(PresetDocument document, int request) {
+        whenStarted(() -> {
+            pendingExport = document;
+            launchExportPicker(request);
+        });
+    }
+
+    private void startTransfer(PresetDocument document, long uploadBytes) {
+        presetGeneration++;
+        if (transfer != null) transfer.close();
+        transfer = new PresetPcTransfer(this, ioExecutor, FileTransferEngine.jni(),
+                new JniNativeApiTransport(), document, uploadBytes);
+        transfer.start();
+    }
+
+    void transferClosed(PresetPcTransfer attempt) {
+        if (transfer == attempt) transfer = null;
+    }
+
+    private void discardPendingExport() {
+        if (pendingExport != null) ioExecutor.execute(pendingExport::discard);
+        pendingExport = null;
+    }
+
+    private void writeExport(Uri uri, PresetDocument document, boolean presets) {
+        if (document == null) {
+            showError(getString(R.string.backup_export_failed_generic));
+            return;
+        }
+        runIo(() -> {
+            try {
+                manager.writeExport(uri, document);
+                runOnUiThread(() -> {
+                    // No screen change follows a backup: the folder status line says it wrote.
+                    if (presets) Toast.makeText(this, R.string.backup_export_success, Toast.LENGTH_LONG).show();
+                    else folderStatusText.setText(R.string.backup_export_success);
+                });
+            } catch (Exception e) {
+                LimeLog.warning("Export failed: " + e);
+                runOnUiThread(() -> showError(getString(R.string.backup_export_failed_generic)));
+            }
+        }, document::discard);
+    }
+
+    void unlockPresets(String encrypted) {
+        promptPresetUnlock(() -> encrypted);
+    }
+
+    private void promptPresetUnlock(Callable<String> source) {
+        int generation = ++presetGeneration;
+        presetDialog = promptUnlockPasswordDialog(password -> importPresets(source, password, generation));
+    }
+
+    private void importPresets(Callable<String> source, char[] password, int generation) {
+        if (generation != presetGeneration) {
+            Arrays.fill(password, '\0');
+            return;
+        }
+        runIo(() -> {
+            try {
+                TouchPresetTransfer.Preview preview = TouchPresetTransfer.prepare(
+                        PadNamedPresets.store(this), source.call(), password);
+                runOnUiThread(() -> {
+                    if (generation == presetGeneration) showPresetPreview(preview);
+                });
+            } catch (BackupCrypto.BackupDecryptionException e) {
+                runOnUiThread(() -> {
+                    if (generation != presetGeneration || isFinishing() || isDestroyed()) return;
+                    promptPresetUnlock(source);
+                    showError(getString(R.string.backup_wrong_password));
+                });
+            } catch (Exception e) {
+                presetError(generation, e);
+            } finally {
+                Arrays.fill(password, '\0');
+            }
+        }, () -> Arrays.fill(password, '\0'));
+    }
+
+    private void presetError(int generation, Exception error) {
+        int message = error instanceof TouchPresetTransfer.MissingTarget
+                ? R.string.touch_presets_missing : R.string.touch_presets_invalid;
+        runOnUiThread(() -> {
+            if (generation != presetGeneration) return;
+            String text = getString(message, error.getMessage());
+            showError(error instanceof TouchPresetTransfer.InvalidPreset
+                    ? getString(R.string.native_title_field, error.getMessage(), text) : text);
+        });
+    }
+
+    void showPresetPreview(TouchPresetTransfer.Preview preview) {
+        if (isFinishing() || isDestroyed()) return;
+        int generation = ++presetGeneration;
+        presetDialog = showBackupDialog(new NavigationDialogBuilder(this).startOnCancel()
+                .setTitle(R.string.touch_presets_import)
+                .setMessage(getString(R.string.touch_presets_preview, preview.count()) + "\n\n" + preview.summary())
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.addpc_button, (dialog, which) -> {
+                    if (generation != presetGeneration || dialog != presetDialog) return;
+                    presetGeneration++;
+                    runIo(() -> {
+                        try {
+                            preview.apply(PadNamedPresets.store(this));
+                            runOnUiThread(() -> Toast.makeText(this, R.string.touch_presets_added, Toast.LENGTH_LONG).show());
+                        } catch (Exception e) {
+                            runOnUiThread(() -> showError(getString(R.string.touch_presets_failed)));
+                        }
+                    }, null);
+                })
+                .create());
+    }
+
+    // The document comes last, as for presets: choosing it creates it, and Cancel here would leave it empty.
+    private void promptExportPassword(MaterialButton button) {
+        promptSavePasswordDialog(R.string.backup_export_dialog_title, true, (password, includeKeys) -> {
+            button.setEnabled(false);
+            runIo(() -> {
+                try {
+                    PresetDocument document = PresetDocument.create(this);
+                    document.write(manager.exportEncrypted(password, includeKeys));
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) document.discard();
+                        else pickExport(document, REQ_EXPORT_FILE);
+                    });
+                } catch (Exception e) {
+                    LimeLog.warning("Backup export failed: " + e);
+                    runOnUiThread(() -> showError(getString(R.string.backup_export_failed_generic)));
+                } finally {
+                    Arrays.fill(password, '\0');
+                    runOnUiThread(() -> button.setEnabled(true));
+                }
+            }, () -> Arrays.fill(password, '\0'));
+        });
     }
 
     private void promptPasswordToEnableAutoSync() {
@@ -346,7 +598,11 @@ public class BackupSyncActivity extends NightjarActivity {
                 ClientBackupManager.PreparedRestore prepared = manager.prepareRestore(envelope, password);
                 runOnUiThread(() -> showPreApplyPreviewDialog(prepared));
             } catch (BackupCrypto.BackupDecryptionException e) {
-                runOnUiThread(() -> showError(getString(R.string.backup_wrong_password)));
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    promptRestorePasswordForFile(sourceUri);
+                    showError(getString(R.string.backup_wrong_password));
+                });
             } catch (Exception e) {
                 LimeLog.warning("Backup restore (file) failed: " + e);
                 runOnUiThread(() -> showError(getString(R.string.backup_restore_failed_generic)));
@@ -368,7 +624,11 @@ public class BackupSyncActivity extends NightjarActivity {
                     showError(getString(R.string.backup_folder_revoked));
                 });
             } catch (BackupCrypto.BackupDecryptionException e) {
-                runOnUiThread(() -> showError(getString(R.string.backup_wrong_password)));
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    promptPasswordForFolderRestore();
+                    showError(getString(R.string.backup_wrong_password));
+                });
             } catch (Exception e) {
                 LimeLog.warning("Backup restore (folder) failed: " + e);
                 runOnUiThread(() -> showError(getString(R.string.backup_restore_failed_generic)));
@@ -435,7 +695,7 @@ public class BackupSyncActivity extends NightjarActivity {
         final boolean[] startedRestore = {false};
         androidx.appcompat.app.AlertDialog dialog = new NavigationDialogBuilder(this)
                 .setTitle(R.string.backup_preview_title)
-                .setView(container)
+                .setView(scrolling(container))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.backup_apply_restore_button, (d, w) -> {
                     startedRestore[0] = true;
@@ -450,7 +710,7 @@ public class BackupSyncActivity extends NightjarActivity {
                                     Toast.LENGTH_LONG).show());
                         } catch (Exception e) {
                             LimeLog.warning("Backup restore apply failed: " + e);
-                            runOnUiThread(() -> showError(getString(R.string.backup_restore_failed_generic)));
+                            runOnUiThread(() -> showError(getString(applyError(e))));
                         } finally {
                             prepared.clear();
                             runOnUiThread(() -> {
@@ -479,6 +739,11 @@ public class BackupSyncActivity extends NightjarActivity {
         });
     }
 
+    static int applyError(Exception error) {
+        return error instanceof ClientBackupManager.SettingsNotSavedException
+                ? R.string.backup_restore_not_saved : R.string.backup_restore_failed_generic;
+    }
+
     private interface SavePasswordCallback {
         void onConfirmed(char[] password, boolean includePairingKeys);
     }
@@ -487,7 +752,43 @@ public class BackupSyncActivity extends NightjarActivity {
         void onPassword(char[] password);
     }
 
-    private void promptSavePasswordDialog(int titleRes, boolean allowIncludeKeys, SavePasswordCallback callback) {
+    private Dialog showBackupDialog(Dialog dialog) {
+        UiHelper.showDialog(this, dialog, dismissed -> {
+            if (presetDialog == dismissed) presetDialog = null;
+        });
+        return dialog;
+    }
+
+    /**
+     * OK runs {@code confirm}, which closes the dialog once the entry is good. Closing it over a mistyped password
+     * would lose what it was for: the file just chosen, or the presets a PC just sent.
+     */
+    private Dialog showPasswordDialog(int title, LinearLayout box, Consumer<Dialog> confirm) {
+        androidx.appcompat.app.AlertDialog dialog = new NavigationDialogBuilder(this)
+                .setTitle(title)
+                .setView(scrolling(box))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .create();
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (dialog.isShowing()) confirm.accept(dialog);
+        });
+        return showBackupDialog(dialog);
+    }
+
+    /** A dialog cuts what does not fit: held sideways or with a large font, its last checkbox could not be reached. */
+    private ScrollView scrolling(LinearLayout content) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        return scroll;
+    }
+
+    private void refuse(EditText field, int message) {
+        field.requestFocus();
+        field.setError(getString(message));
+    }
+
+    private Dialog promptSavePasswordDialog(int titleRes, boolean allowIncludeKeys, SavePasswordCallback callback) {
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -519,27 +820,23 @@ public class BackupSyncActivity extends NightjarActivity {
             includeKeys = null;
         }
 
-        UiHelper.showDialog(this, new NavigationDialogBuilder(this)
-                .setTitle(titleRes)
-                .setView(box)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    String p1 = pass1.getText().toString();
-                    String p2 = pass2.getText().toString();
-                    if (p1.isEmpty()) {
-                        showError(getString(R.string.backup_password_empty));
-                        return;
-                    }
-                    if (!p1.equals(p2)) {
-                        showError(getString(R.string.backup_password_mismatch));
-                        return;
-                    }
-                    callback.onConfirmed(p1.toCharArray(), includeKeys != null && includeKeys.isChecked());
-                })
-                .create());
+        return showPasswordDialog(titleRes, box, dialog -> {
+            String p1 = pass1.getText().toString();
+            String p2 = pass2.getText().toString();
+            if (p1.isEmpty()) {
+                refuse(pass1, R.string.backup_password_empty);
+                return;
+            }
+            if (!p1.equals(p2)) {
+                refuse(pass2, R.string.backup_password_mismatch);
+                return;
+            }
+            dialog.dismiss();
+            callback.onConfirmed(p1.toCharArray(), includeKeys != null && includeKeys.isChecked());
+        });
     }
 
-    private void promptUnlockPasswordDialog(UnlockPasswordCallback callback) {
+    private Dialog promptUnlockPasswordDialog(UnlockPasswordCallback callback) {
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -550,22 +847,18 @@ public class BackupSyncActivity extends NightjarActivity {
         pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(pass);
 
-        UiHelper.showDialog(this, new NavigationDialogBuilder(this)
-                .setTitle(R.string.backup_unlock_title)
-                .setView(box)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    String value = pass.getText().toString();
-                    if (value.isEmpty()) {
-                        showError(getString(R.string.backup_password_empty));
-                        return;
-                    }
-                    callback.onPassword(value.toCharArray());
-                })
-                .create());
+        return showPasswordDialog(R.string.backup_unlock_title, box, dialog -> {
+            String value = pass.getText().toString();
+            if (value.isEmpty()) {
+                refuse(pass, R.string.backup_password_empty);
+                return;
+            }
+            dialog.dismiss();
+            callback.onPassword(value.toCharArray());
+        });
     }
 
-    private void showError(String message) {
+    void showError(String message) {
         if (isFinishing() || isDestroyed()) {
             return;
         }

@@ -1,6 +1,5 @@
 //! Split screen's setup page (`ui::split_screen`): what it starts and how it looks.
 
-use super::harness::*;
 use super::*;
 
 fn named(id: i32, name: &str) -> nightjar_policy::http::App {

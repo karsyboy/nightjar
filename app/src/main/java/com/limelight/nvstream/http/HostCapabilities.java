@@ -63,6 +63,8 @@ public final class HostCapabilities {
         /** CursorShapeVersion 3: the PC reports its cursor's state, so the mouse switches modes by itself. */
         AUTOMATIC_MOUSE(R.string.host_feature_automatic_mouse),
         FRAME_WARP(R.string.host_feature_frame_warp),
+        /** MotionCoverVersion: the PC says how each picture moved, to bridge missing ones. */
+        MOTION_COVER(0),
         NATIVE_API(0),
         SLEEP(0),
         FILE_UPLOAD(0),
@@ -195,6 +197,8 @@ public final class HostCapabilities {
     public static final int NATIVE_CURSOR_SHAPE_LARGE = 4;
     /** The host advertised CursorShapeVersion 3 (cursor state for automatic mouse mode). */
     public static final int NATIVE_CURSOR_STATE = 8;
+    /** Not from serverinfo: MoonBridge adds it to the engine's bits for a stream that asks for motion cover. */
+    public static final int NATIVE_MOTION_COVER = 32;
     public static final String NVIDIA_ENHANCEMENTS_FIELD = "NvidiaEnhancements";
     public static final String MAX_VIDEO_PACKET_FIELD = "MaxVideoPacket";
     public static final int MAX_VIDEO_PACKET = 8192;
@@ -208,6 +212,7 @@ public final class HostCapabilities {
     private final Family family;
     private final String hostVersion;
     private final int nativeApiVersion;
+    private final int internetPlayVersion;
     private final int hdrFormats;
     private final int maxVideoPacket;
     private final int nvidiaEnhancements;
@@ -222,6 +227,7 @@ public final class HostCapabilities {
         this.family = Family.UNKNOWN;
         this.hostVersion = null;
         this.nativeApiVersion = -1;
+        this.internetPlayVersion = Integer.MIN_VALUE;
         this.hdrFormats = 0;
         this.maxVideoPacket = 0;
         this.nvidiaEnhancements = 0;
@@ -241,6 +247,7 @@ public final class HostCapabilities {
         this.family = Family.valueOf(snap.getString("family"));
         this.hostVersion = snap.isNull("host_version") ? null : snap.getString("host_version");
         this.nativeApiVersion = snap.getInt("native_api_version");
+        this.internetPlayVersion = snap.optInt("internet_play_version", Integer.MIN_VALUE);
         this.hdrFormats = snap.getInt("hdr_formats");
         this.maxVideoPacket = snap.getInt("max_video_packet");
         this.nvidiaEnhancements = snap.getInt("nvidia_enhancements");
@@ -300,6 +307,8 @@ public final class HostCapabilities {
     public boolean isRubylight() { return family == Family.RUBYLIGHT; }
     public String hostVersion() { return hostVersion; }
     public int nativeApiVersion() { return nativeApiVersion; }
+    /** Play over the internet on the PC: 0 while it is off there, -1 without it, {@code Integer.MIN_VALUE} unknown. */
+    public int internetPlayVersion() { return internetPlayVersion; }
     public boolean has(Feature feature) { return availability(feature).isSupported(); }
     public boolean hasWorkstationAgent() { return has(Feature.WORKSTATION_AGENT); }
     public int maxVideoPacket() { return maxVideoPacket; }

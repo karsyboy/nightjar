@@ -5,8 +5,9 @@
 //!   ([`PresentClock`]), so the display refreshes at the game's cadence instead of the
 //!   network's. Presents are immediate (tearing allowed) at the scheduled time.
 //! - immediate: shown as soon as decoded (lowest latency; tears without VRR).
-//! - vsync: the newest picture at each refresh, or with the FPS limit and smoothest frame pacings
-//!   (`config::FramePacing`) each picture in turn.
+//! - vsync: the newest picture at each refresh. At the display's own rate the Balanced frame pacing
+//!   (`config::FramePacing`) gives each picture a refresh by the PC's frame time instead, and the FPS
+//!   limit and smoothest ones show each picture in turn.
 //! - beam race: immediate, and a picture still being received is shown slice by slice just ahead
 //!   of the display's beam (`stream::race`); chosen once the display is known to allow it.
 //!
@@ -486,6 +487,14 @@ impl VideoTexture {
         self.destroy_epoch
     }
 
+    #[cfg(all(test, windows))]
+    pub(in crate::stream) fn simulate_stalled_pyrowave_decode(&mut self) {
+        self.planes
+            .as_mut()
+            .expect("a current plane pass")
+            .age_decode_watchdog(PLANES_DECODE_DEADLINE);
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(in crate::stream) fn vulkan_has_copy_planes(&self) -> Option<bool> {
         self.vulkan
@@ -642,8 +651,8 @@ impl VideoTexture {
     #[cfg(not(windows))]
     pub fn set_direct_packed(&mut self, _direct_packed: bool) {}
 
-    /// The picture can only be shown on an HDR output. An HLG picture can be shown on an SDR one
-    /// too: the draw pass and the plane shader draw it for HLG's reference display, tone mapped.
+    /// The picture is made for an HDR output: on an SDR one SDL tone maps it. An HLG picture is
+    /// not: the draw pass and the plane shader draw it for the output there is.
     #[cfg(test)]
     pub fn needs_hdr_output(&self) -> bool {
         self.is_hdr() && !self.hlg_frame

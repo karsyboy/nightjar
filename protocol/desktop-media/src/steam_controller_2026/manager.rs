@@ -297,7 +297,7 @@ impl Sc26Manager {
         c.imu_enabled = false;
         c.prev_local_buttons = 0;
         c.prev_local_axes = [0; 4];
-        c.prev_local_pad_pos = [None; 2];
+        c.local_pad_contacts = [None; 2];
         c.prev_local_pad_clicks = 0;
         c.suppressed_pad_clicks = 0;
         c.chord = Sc26ChordState::default();
@@ -340,7 +340,7 @@ impl Sc26Manager {
         c.imu_enabled = false;
         c.prev_local_buttons = 0;
         c.prev_local_axes = [0; 4];
-        c.prev_local_pad_pos = [None; 2];
+        c.local_pad_contacts = [None; 2];
         c.prev_local_pad_clicks = 0;
         c.chord = Sc26ChordState::default();
     }
@@ -439,6 +439,14 @@ impl Sc26Manager {
             .iter()
             .filter(|c| c.linked && !c.refused && usize::from(c.sent_as) < MAX_PADS)
             .fold(0, |m, c| m | (1 << c.sent_as))
+    }
+
+    /// The slot each linked controller is sent as, with its name.
+    pub fn players(&self) -> impl Iterator<Item = (u8, &str)> + '_ {
+        self.controllers
+            .iter()
+            .filter(|c| c.linked && !c.refused && usize::from(c.sent_as) < MAX_PADS)
+            .map(|c| (c.sent_as, sc26_hid::product_name(c.info.pid)))
     }
 
     pub fn launch_mask(&self) -> u32 {
@@ -644,6 +652,7 @@ impl Sc26Manager {
             c.last_accel_at = None;
             c.last_gyro_at = None;
             let _ = c.sync_imu(false);
+            c.local_pad_contacts = [None; 2];
             c.trackpads = TrackpadTracker::default();
         }
         if let Sc26Driver::Async {

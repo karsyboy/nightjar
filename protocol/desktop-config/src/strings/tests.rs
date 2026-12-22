@@ -9,6 +9,15 @@ pub fn with_lang<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
 }
 
 #[test]
+fn a_longer_notice_shows_longer_within_limits() {
+    let seconds = |text: &str| notice_shown(text).as_secs_f32();
+    assert_eq!(seconds("Microphone muted"), 4.0);
+    assert_eq!(seconds(&"a".repeat(100)), 7.0);
+    assert_eq!(seconds(&"字".repeat(50)), 7.0);
+    assert_eq!(seconds(&"a".repeat(400)), 12.0);
+}
+
+#[test]
 fn english_is_the_literal_and_german_is_looked_up() {
     assert_eq!(translate(Lang::En, "Add PC"), "Add PC");
     assert_eq!(translate(Lang::De, "Add PC"), "PC hinzufügen");
@@ -986,6 +995,62 @@ fn no_text_is_left_in_the_ui_code() {
     assert!(found.is_empty(), "text without tr():\n{}", found.join("\n"));
 }
 
+/// What the webOS app says without a translation: the statistics' labels, as in the desktop's
+/// overlay, the name the TV pairs with, and details of the TV's libraries.
+const TV_IN_ENGLISH: [&str; 13] = [
+    "TV buffer",
+    "Round trip",
+    "PC encode",
+    "Frame transfer",
+    "Frame size",
+    "Measured delay",
+    "Frames lost",
+    "LG TV (Nightjar)",
+    "NDL stayed in {other:?} after requesting PCM fallback",
+    "SDL is shutting down",
+    "SDL2 lacks {}: {e}",
+    "SDL audio could not start: {}",
+    "SDL audio device could not open: {}",
+];
+
+/// `line: text` for every literal that reads like a sentence or a label (a capital first, more
+/// than one word) and goes neither through a translation nor into the log.
+fn untranslated_sentences(source: &str) -> Vec<(usize, String)> {
+    let lexed = lex(source);
+    lexed
+        .literals
+        .iter()
+        .filter(|(start, text)| {
+            let before = lexed.code[..*start].trim_end();
+            text.starts_with(char::is_uppercase)
+                && text.contains(' ')
+                && !["tr(", "trf(", "en(", "logf!(", "expect("]
+                    .iter()
+                    .any(|call| before.ends_with(call))
+        })
+        .map(|(start, text)| (line_of(&lexed.code, *start), text.clone()))
+        .collect()
+}
+
+/// The webOS app hands its texts to toasts, dialogs and events of its own, which no list of calls
+/// covers. Most of what it said around a stream was English in every language.
+#[test]
+fn the_webos_app_says_nothing_in_english_only() {
+    let mut found = Vec::new();
+    for (file, source) in MARKED_ONLY.into_iter().filter(|(file, _)| file.starts_with("webos/")) {
+        for (line, text) in untranslated_sentences(source) {
+            if !TV_IN_ENGLISH.contains(&text.as_str()) {
+                found.push(format!("{file}:{line}: {text:?}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "text without tr():\n{}", found.join("\n"));
+    let caught = untranslated_sentences(
+        "self.toast(\"Not here.\".into()); logf!(\"Not shown.\"); tr(\"Is fine.\"); f(\"an_id\");",
+    );
+    assert_eq!(caught, [(1, "Not here.".to_owned())]);
+}
+
 #[test]
 fn the_scan_finds_what_it_is_meant_to_find() {
     let found = |code: &str| bare_texts("t.rs", code, &TEXT_CALLS);
@@ -1105,6 +1170,16 @@ fn a_translated_text_is_not_used_bare() {
             // `name == "App"` compares; it does not show anything.
             let before = lexed.code[..*start].trim_end();
             if before.ends_with("==") || before.ends_with("!=") {
+                continue;
+            }
+            // Neither does a pattern of a match, nor the name of a folder in a path.
+            let after = literal(&lexed.code[*start..]).map_or("", |(_, end)| {
+                lexed.code[*start + end..].trim_start()
+            });
+            if after.starts_with("=>")
+                || (after.starts_with('|') && !after.starts_with("||"))
+                || before.ends_with("folder.join(")
+            {
                 continue;
             }
             if table.contains_key(text.as_str()) && !at.contains(&(file, *start)) {

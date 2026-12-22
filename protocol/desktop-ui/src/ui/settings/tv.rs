@@ -20,31 +20,30 @@ const HIDDEN: &[&str] = &[
     "sdr_10bit",
     "native_decoders",
     "frame_warp",
+    "motion_cover",
     "adaptive_quality",
     "quality_min_short_edge",
     "quality_min_fps",
     "hdr_desktop_brightness",
     "rtx_hdr",
     "rtx_video",
-    // Display & image
+    // Display & image, which keeps the PC's own display
     "window_mode",
     "video_scaling",
     "vrr",
     "frame_pacing",
     "vsync",
+    "fractional_vsync",
+    "phase_lock",
     "upscaling",
     "upscale_sharpness",
     "align_video_top",
     "full_range",
-    "host_display",
-    "virtual_display_scale",
-    "virtual_display_dpi",
-    // Mouse & keyboard (Mouse mode and Send system keys apply on webOS TVs too)
+    // Mouse & keyboard (Mouse mode, Mouse speed, the side buttons and Send system keys apply on
+    // webOS TVs too)
     "pointer_region_lock",
     "keyboard_follows_text_fields",
     "clipboard_sync",
-    "mouse_speed",
-    "mouse_nav_buttons",
     "native_touchpad",
     "stream_hotkeys",
     "keyboard_shortcuts",
@@ -52,7 +51,6 @@ const HIDDEN: &[&str] = &[
     "swap_macos_modifiers",
     // Controller: the TV's app is always in front, its USB devices stay its own, and the Control
     // Center is driven with the D-pad.
-    "emulated_controller",
     "background_controllers",
     "disable_ui_gamepad",
     "stream_menu_buttons",
@@ -71,10 +69,8 @@ const HIDDEN: &[&str] = &[
     "audio_passthrough",
     // Streaming
     "overlay_position",
-    "auto_reconnect",
     "connection_test",
     "client_roaming",
-    "network_grace_ms",
     "jumbo_frames",
     "wifi_keepawake",
     "internet_play",
@@ -114,7 +110,7 @@ const HIDDEN: &[&str] = &[
 ];
 
 /// Sections with no row left on a TV, left out of its section list.
-const HIDDEN_SECTIONS: &[&str] = &[en("Display & image"), en("Advanced"), en("Debug")];
+const HIDDEN_SECTIONS: &[&str] = &[en("Advanced"), en("Debug")];
 
 /// An Apple TV streams with the iPhone's media engine, so it keeps what webOS leaves out (picture,
 /// pacing, upscaling, HDR) and leaves out what an iPhone does (`ios::hides`, `ios::is_ios_only`)

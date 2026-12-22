@@ -50,6 +50,11 @@ public final class Invites {
             case 2: return context.getString(R.string.invite_refused);
             case 3: return context.getString(R.string.invite_internet_off);
             case 4: return context.getString(R.string.invite_known_pc);
+            case 6: return context.getString(R.string.invite_pc_silent);
+            case 7: return context.getString(R.string.invite_network_blocks);
+            // The PC's own words, cleaned by the engine: no such quotation mark is left inside them.
+            case 8: return context.getString(R.string.pair_pc_says,
+                    english.substring(english.indexOf('“') + 1, english.lastIndexOf('”')));
             default: return english;
         }
     }

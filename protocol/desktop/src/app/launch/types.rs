@@ -8,6 +8,7 @@ pub(crate) fn input_only_settings(settings: &mut config::Settings) {
     settings.hdr = false;
     (settings.prefer_yuv444, settings.sdr_10bit) = (false, false);
     (settings.upscaling, settings.frame_warp) = (config::Upscaling::Bilinear, false);
+    settings.motion_cover = false;
     settings.codec = config::CodecPreference::H264;
     settings.width = 1280;
     settings.height = 720;
@@ -34,13 +35,92 @@ pub(crate) fn small_stream(settings: &mut config::Settings) {
     // Nothing is shown, so nothing is offered beyond plain 4:2:0 or said about it, or scaled.
     (settings.prefer_yuv444, settings.sdr_10bit) = (false, false);
     (settings.upscaling, settings.frame_warp) = (config::Upscaling::Bilinear, false);
+    settings.motion_cover = false;
 }
 
-/// What a decoder check's result holds for: the decoder and the formats it checked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChromaRetry {
+    /// The host refused packed color after launch. Explain that refusal once.
+    HostRefused(u64),
+    /// The renderer changed after local fallback. Keep its notice and probe on that renderer.
+    PlainProbe(u64),
+}
+
+/// Match the settings the renderer can actually draw, keeping the saved preference intact.
+// Linux and macOS check for missing GPU features before launch.
+#[cfg(unix)]
+pub(crate) fn plain_planes(
+    mut request: config::Settings,
+    planned: impl FnOnce(&config::Settings) -> bool,
+) -> bool {
+    request.prefer_yuv444 = false;
+    planned(&request)
+}
+
+/// The decoder, formats and whether HEVC Main can try KMS planes.
 pub(crate) type ProbeKey = (Hardware, u32, bool);
 
-pub(crate) fn probe_key(hardware: Hardware, wanted: u32, _settings: &config::Settings) -> ProbeKey {
-    (hardware, wanted, false)
+pub(crate) fn base_probe_key(hardware: Hardware, wanted: u32, kms_planes: bool) -> ProbeKey {
+    let planes = kms_planes && wanted & nightjar_core::sdp::VIDEO_FORMAT_H265 != 0;
+    (hardware, wanted, planes)
+}
+
+pub(crate) fn plane_probe_changed(key: ProbeKey, final_planes: bool) -> bool {
+    key.0 != Hardware::None && key != base_probe_key(key.0, key.1, final_planes)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn losing_full_chroma_probes_the_final_hevc_plane_path() {
+    use nightjar_core::sdp::VIDEO_FORMAT_H265;
+    let request = config::Settings {
+        prefer_yuv444: true,
+        upscaling: config::Upscaling::Bilinear,
+        frame_warp: false,
+        ..Default::default()
+    };
+    let gl = |s: &config::Settings| stream::kms_scanout::renderer_work(s).is_none();
+    assert!(!gl(&request));
+    let left_out = full_chroma::gpu_check(&request, |_| Some("OpenGL".into())).unwrap();
+    assert!(left_out);
+    let final_planes = plain_planes(request.clone(), gl);
+    assert!(final_planes);
+    let key = |planes| {
+        base_probe_key(
+            Hardware::Auto(std::ptr::null_mut(), None),
+            VIDEO_FORMAT_H265,
+            planes,
+        )
+    };
+    // Explicit OpenGL probes plain HEVC immediately. Automatic switching off the GPU
+    // after a failed packed probe must discard the incompatible result exactly once.
+    assert!(!plane_probe_changed(key(final_planes), final_planes));
+    assert!(plane_probe_changed(key(false), final_planes));
+    assert!(!plain_planes(
+        config::Settings {
+            frame_warp: true,
+            ..request
+        },
+        gl
+    ));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn prime_probe_cache_tracks_plane_eligibility_only_for_hevc_main() {
+    use nightjar_core::sdp::{VIDEO_FORMAT_H265, VIDEO_FORMAT_H265_MAIN10};
+    let hardware = Hardware::Auto(std::ptr::null_mut(), None);
+    let key = |format, planes| base_probe_key(hardware, format, planes);
+    let cached = Some(CachedBaseProbe {
+        key: key(VIDEO_FORMAT_H265, true),
+        result: stream::color_probe::Base::software(),
+        sticky: true,
+    });
+    assert!(peek_base_probe(&cached, key(VIDEO_FORMAT_H265, false)).is_none());
+    assert_eq!(
+        key(VIDEO_FORMAT_H265_MAIN10, true),
+        key(VIDEO_FORMAT_H265_MAIN10, false)
+    );
 }
 
 /// Cached result of `color_probe::probe_base`. A transient V4L2 M2M failure (Nightjar #77) is
@@ -162,6 +242,36 @@ pub(crate) enum PinPending {
     },
     /// Continue here's press, and with it the stream start it leads to.
     ContinueHere { host: u64, app: i32 },
+}
+
+/// What the player chose in a stream that a card leads back to: the start it makes builds its settings
+/// anew, from the main ones and the PC's, game's and profile's.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StreamKept {
+    pub(crate) muted: bool,
+    /// None for a start that never showed a stream.
+    pub(crate) menu: Option<stream::MenuSettings>,
+}
+
+impl StreamKept {
+    pub(crate) fn of(plan: &LaunchPlan) -> Self {
+        Self {
+            muted: plan.microphone_muted,
+            menu: plan
+                .reconnecting
+                .then(|| stream::MenuSettings::of(&plan.settings)),
+        }
+    }
+
+    /// After `plan`'s start failed: one that never showed a stream leaves what the player chose in
+    /// the stream before it.
+    pub(crate) fn after(self, plan: &LaunchPlan) -> Self {
+        let now = Self::of(plan);
+        Self {
+            menu: now.menu.or(self.menu),
+            ..now
+        }
+    }
 }
 
 /// What asked for a launch. The log names it, so it shows what had the PC start or replace a game.

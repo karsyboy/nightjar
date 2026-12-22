@@ -42,6 +42,20 @@ public class SettingsMigrationsAndChoicesTest {
     }
 
     @Test
+    public void passthroughDefaultsToOffAndUnknownFormatsKeepAutomatic() {
+        Application app = RuntimeEnvironment.getApplication();
+        PreferenceConfiguration defaults = PreferenceConfiguration.readPreferences(app);
+        assertFalse(defaults.audioPassthrough);
+        assertEquals(0, defaults.audioPassthroughCodec);
+        prefs().edit().putBoolean("checkbox_audio_passthrough", true)
+                .putString("list_audio_passthrough_format", "future").commit();
+        assertEquals(0, PreferenceConfiguration.readPreferences(app).audioPassthroughCodec);
+        prefs().edit().putString("list_audio_passthrough_format", "eac3").commit();
+        assertEquals(com.limelight.binding.audio.AudioPassthrough.CODEC_EAC3,
+                PreferenceConfiguration.readPreferences(app).audioPassthroughCodec);
+    }
+
+    @Test
     public void renamedSettingsKeepTheirStoredValueUnderTheNewName() {
         for (String[] rename : PreferenceConfiguration.RENAMED_PREFS) {
             assertTrue(rename[0], RETIRED.contains(rename[0]));
@@ -65,6 +79,36 @@ public class SettingsMigrationsAndChoicesTest {
         assertFalse(prefs().contains(AutoBitrateChoice.RETIRED_BUSY));
         assertEquals(AutoBitrateChoice.SOONER, prefs().getString(AutoBitrateChoice.SETTINGS_KEY, null));
         assertTrue(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).autoBitrate);
+    }
+
+    // nightjar#243: 7.2.0 removed "Low-latency decoding" and deleted a saved Off, which some boxes need for AV1.
+    @Test
+    public void lowLatencyDecodingOffFromBefore720KeepsAv1WithoutItsFlags() {
+        Application app = RuntimeEnvironment.getApplication();
+        Object[][] cases = {
+                {false, false, PreferenceConfiguration.AV1_LOW_LATENCY_OFF},
+                {true, false, PreferenceConfiguration.AV1_LOW_LATENCY_AUTO},
+                {false, true, PreferenceConfiguration.AV1_LOW_LATENCY_AUTO},
+                {true, true, PreferenceConfiguration.AV1_LOW_LATENCY_AUTO},
+        };
+        for (Object[] row : cases) {
+            prefs().edit().clear()
+                    .putInt(SettingsCatalogGen.PREFS_VERSION_PREF_STRING, SettingsCatalogGen.PROFILE_NATIVE_VERSION)
+                    // The XML default may be written before the first read.
+                    .putString("list_av1_low_latency_mode", "auto")
+                    .putBoolean("checkbox_codec_low_latency", (Boolean) row[0])
+                    .putBoolean("checkbox_vendor_low_latency", (Boolean) row[1]).commit();
+            PreferenceConfiguration read = PreferenceConfiguration.readPreferences(app);
+            assertEquals(Arrays.toString(row), row[2], read.av1LowLatencyMode);
+            assertEquals(PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO, read.hevcLowLatency());
+            assertFalse(prefs().contains("checkbox_codec_low_latency"));
+            assertFalse(prefs().contains("checkbox_vendor_low_latency"));
+            assertEquals(row[2], PreferenceConfiguration.readPreferences(app).av1LowLatencyMode);
+        }
+        // A choice made since then stays, also when an older backup brings the switch back.
+        prefs().edit().putString("list_av1_low_latency_mode", "on")
+                .putBoolean("checkbox_codec_low_latency", false).putBoolean("checkbox_vendor_low_latency", false).commit();
+        assertEquals(PreferenceConfiguration.AV1_LOW_LATENCY_ON, PreferenceConfiguration.readPreferences(app).av1LowLatencyMode);
     }
 
     @Test

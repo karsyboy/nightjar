@@ -47,9 +47,12 @@ import static org.junit.Assert.assertTrue;
 @Config(sdk = 29, application = Application.class, instrumentedPackages = "com.limelight.nvstream.jni",
         shadows = {DecoderFailureTest.FailingCodec.class, PcViewLifecycleTest.NoNativeMoonBridge.class})
 public class DecoderFailureVendorKeysTest {
+    private static final String AML_AV1 = "OMX.amlogic.av1.decoder.awesome2";
+    private static final String AV1 = "video/av01";
     private static final String HEVC = "video/hevc";
     private static final String MTK_HEVC = "c2.mtk.hevc.decoder";
     private static final String MTK_DV = "c2.mtk.dvhe.st.decoder";
+    private static final String MTK_DV_AV1 = "c2.mtk.dvav1.10.decoder";
 
     private final List<Integer> terminated = new CopyOnWriteArrayList<>();
     private final List<Throwable> uncaught = new CopyOnWriteArrayList<>();
@@ -69,6 +72,7 @@ public class DecoderFailureVendorKeysTest {
     private Thread.UncaughtExceptionHandler previousHandler;
     private ActivityController<Activity> activity;
     private MediaCodecDecoderRenderer renderer;
+    private final PreferenceConfiguration prefs = new PreferenceConfiguration();
 
     @Before
     public void setUp() {
@@ -151,12 +155,13 @@ public class DecoderFailureVendorKeysTest {
         List<String> droppedNames = new ArrayList<>();
         for (String key : dropped) droppedNames.add(key.substring(0, key.indexOf('=')));
         assertTrue(dropped.toString(), droppedNames.containsAll(tuned));
+        assertFalse(dropped.toString(), droppedNames.contains(MediaFormat.KEY_LOW_LATENCY));
         // The log says the keys went after a hang, and which.
         assertTrue(log.toString(), log.stream().anyMatch(line -> line.startsWith(MTK_HEVC + " took no input for ") &&
                 line.endsWith(" ms with its vendor low-latency keys, again after a reset; setting it up again" +
                         " without them: " + String.join(", ", dropped))));
-        assertTrue(log.toString(), log.contains("Decoder " + MTK_HEVC + " gets no vendor low-latency keys: it took" +
-                " no input with them (" + String.join(", ", dropped) + ")"));
+        assertTrue(log.toString(), log.contains("Decoder " + MTK_HEVC + " gets no vendor low-latency keys: it hung" +
+                " with them (" + String.join(", ", dropped) + ")"));
         assertTrue(log.toString(), log.stream().anyMatch(line -> line.startsWith("Decoder " + MTK_HEVC +
                 " (vendor keys not run on this hardware) tuning keys applied: ") &&
                 line.endsWith("; dropped after a hang: " + String.join(", ", dropped))));
@@ -173,8 +178,29 @@ public class DecoderFailureVendorKeysTest {
         assertTrue(terminated.isEmpty());
     }
 
+    /** Hanging without its vendor keys as well, the decoder loses Android's flag too, and the record names both. */
     @Test
-    public void aDecoderThatHangsWithoutItsVendorKeysTooEndsTheStreamUnrecorded() {
+    public void aDecoderThatStillHangsWithoutItsVendorKeysRunsWithoutAndroidsFlagToo() {
+        renderer = streamWithVendorKeys(MTK_HEVC, HEVC);
+        RealRebuild recovery = realRebuild();
+        hangTwice();
+        recoverOnTheInputThread();
+        List<String> both = new ArrayList<>(hungKeys(MTK_HEVC, HEVC));
+        assertFalse(both.toString(), both.isEmpty() || both.contains("low-latency=1"));
+        both.add(0, "low-latency=1");
+
+        assertFalse(fetch());
+        recoverOnTheInputThread();
+        assertEquals(Arrays.asList("reset", "configure", "rebuild", "rebuild"), recovery.steps);
+        assertNoLowLatencyKeys(renderer);
+        assertTrue(log.toString(), log.contains("Decoder " + MTK_HEVC + " gets no low-latency keys: it hung with them (" +
+                String.join(", ", both) + ")"));
+        assertTrue(terminated.isEmpty());
+        assertEquals(both, recordAfter(MTK_HEVC, HEVC, 600, 10_000));
+    }
+
+    @Test
+    public void aDecoderThatHangsWithoutAnyLowLatencyKeyEndsTheStreamUnrecorded() {
         renderer = streamWithVendorKeys(MTK_HEVC, HEVC);
         RealRebuild recovery = realRebuild();
         FailingCodec.released = false;
@@ -184,15 +210,19 @@ public class DecoderFailureVendorKeysTest {
         assertFalse(fetch());
         recoverOnTheInputThread();
         assertEquals(Arrays.asList("reset", "configure", "rebuild"), recovery.steps);
+        // No frame without them either: Android's flag goes.
+        assertFalse(fetch());
+        recoverOnTheInputThread();
+        assertEquals(Arrays.asList("reset", "configure", "rebuild", "rebuild"), recovery.steps);
         assertTrue(terminated.isEmpty());
 
-        // No frame without them either: the stream ends, with no other try.
+        // Still none, and nothing left to leave out: the stream ends, with no other try.
         assertFalse(fetch());
         assertEquals(Collections.singletonList(MoonBridge.CLIENT_ERROR_DECODER), terminated);
         String failure = renderer.getDecoderFailure();
         assertTrue(failure, failure.startsWith(MTK_HEVC + " took no input for "));
-        assertTrue(failure, failure.contains(", also after its setup without vendor low-latency keys"));
-        assertEquals(Arrays.asList("reset", "configure", "rebuild"), recovery.steps);
+        assertTrue(failure, failure.contains(", also after its setup without low-latency keys"));
+        assertEquals(Arrays.asList("reset", "configure", "rebuild", "rebuild"), recovery.steps);
         // The keys were not what hung it: nothing is recorded against them.
         ReflectionHelpers.setField(renderer, "numFramesOut", 600);
         ShadowSystemClock.advanceBy(Duration.ofMillis(10_000));
@@ -201,7 +231,7 @@ public class DecoderFailureVendorKeysTest {
     }
 
     @Test
-    public void aDecoderThatAlsoHangsWithoutItsVendorKeysIsNotRecordedThoughItRunsWellLater() {
+    public void aDecoderThatAlsoHangsWithoutItsKeysIsNotRecordedThoughItRunsWellLater() {
         renderer = streamWithVendorKeys(MTK_HEVC, HEVC);
         RealRebuild recovery = realRebuild();
         FailingCodec.released = false;
@@ -209,11 +239,13 @@ public class DecoderFailureVendorKeysTest {
         recoverOnTheInputThread();
         assertFalse(fetch());
         recoverOnTheInputThread();
-        // Frames without the keys, then no input again: reset as any decoder, without the keys.
+        assertFalse(fetch());
+        recoverOnTheInputThread();
+        // Frames without any of the keys, then no input again: reset as any decoder, without the keys.
         ReflectionHelpers.setField(renderer, "numFramesOut", 10);
         assertFalse(fetch());
         recoverOnTheInputThread();
-        assertEquals(Arrays.asList("reset", "configure", "rebuild", "reset", "configure"), recovery.steps);
+        assertEquals(Arrays.asList("reset", "configure", "rebuild", "rebuild", "reset", "configure"), recovery.steps);
         // It runs well after that reset, but the keys were not all of the hang: no record.
         ReflectionHelpers.setField(renderer, "numFramesOut", 10 + 600);
         ShadowSystemClock.advanceBy(Duration.ofMillis(10_000));
@@ -240,11 +272,125 @@ public class DecoderFailureVendorKeysTest {
         assertTrue(terminated.isEmpty());
     }
 
+    /**
+     * nightjar#243: a box's AV1 decoder takes every frame and shows none, and whether the vendor key or
+     * Android's flag does it was never found out. The setup after the hang has neither, and the next
+     * streams start that way, also after an app update.
+     */
     @Test
-    public void aDecoderWhoseFormatHasNoVendorKeysEndsTheStreamAsBefore() {
-        // The vendor setting is on, but this decoder's format gets nothing from it.
+    public void anAmlogicAv1DecoderThatShowsNothingRunsWithoutAnyLowLatencyKeyAlsoAfterAnAppUpdate() {
+        renderer = streamWithVendorKeys(AML_AV1, AV1);
+        MediaFormat asked = ReflectionHelpers.getField(renderer, "configuredFormat");
+        assertEquals(1, asked.getInteger(MediaFormat.KEY_LOW_LATENCY));
+        assertEquals(1, asked.getInteger("vendor.low-latency.enable"));
+        RealRebuild recovery = realRebuild();
+        assertTrue(renderer.recovery.resetHungDecoder(6000, true));
+        recoverOnTheInputThread();
+        assertTrue(renderer.recovery.resetHungDecoder(6000, true));
+        recoverOnTheInputThread();
+        assertEquals(Arrays.asList("reset", "configure", "rebuild"), recovery.steps);
+        assertNoLowLatencyKeys(renderer);
+        assertTrue(terminated.isEmpty());
+        assertNotNull(recordAfter(AML_AV1, AV1, 600, 10_000));
+        releaseDecoder(renderer);
+
+        activity.get().getSharedPreferences(VendorKeyHangs.PREFS, 0).edit()
+                .putString(VendorKeyHangs.STAMP, "801|" + android.os.Build.FINGERPRINT).commit();
+        renderer = streamWithVendorKeys(AML_AV1, AV1);
+        assertNoLowLatencyKeys(renderer);
+        releaseDecoder(renderer);
+
+        // On asks for them all the same.
+        prefs.av1LowLatencyMode = PreferenceConfiguration.AV1_LOW_LATENCY_ON;
+        renderer = streamWithVendorKeys(AML_AV1, AV1);
+        MediaFormat on = ReflectionHelpers.getField(renderer, "configuredFormat");
+        assertEquals(1, on.getInteger(MediaFormat.KEY_LOW_LATENCY));
+        assertEquals(1, on.getInteger("vendor.low-latency.enable"));
+    }
+
+    @Test
+    public void av1FlagsOffLeaveOutEveryLowLatencyKeyForAv1Only() {
+        prefs.av1LowLatencyMode = PreferenceConfiguration.AV1_LOW_LATENCY_OFF;
+        renderer = streamWithVendorKeys(AML_AV1, AV1);
+        assertNoLowLatencyKeys(renderer);
+        assertEquals("off (av1_off)", MediaCodecOverlayReport.describeVendor(renderer));
+        releaseDecoder(renderer);
+        renderer = streamWithVendorKeys(MTK_HEVC, HEVC);
+        MediaFormat hevc = ReflectionHelpers.getField(renderer, "configuredFormat");
+        assertEquals(1, hevc.getInteger(MediaFormat.KEY_LOW_LATENCY));
+        assertFalse(vendorKeys(hevc).isEmpty());
+    }
+
+    /** A Dolby Vision decoder takes AV1 (profile 10) as video/dolby-vision: what holds for AV1 holds there too. */
+    @Test
+    public void dolbyVisionOnAv1LosesEveryKeyAtOnceAndFollowsTheAv1Setting() {
+        renderer = dolbyVisionAv1StreamWithVendorKeys();
+        MediaFormat asked = ReflectionHelpers.getField(renderer, "configuredFormat");
+        assertEquals(HdrFormatPolicy.MIME_DOLBY_VISION, asked.getString(MediaFormat.KEY_MIME));
+        assertEquals(1, asked.getInteger(MediaFormat.KEY_LOW_LATENCY));
+        assertFalse(((List<?>) ReflectionHelpers.getField(renderer, "lowLatencyKeysVendor")).isEmpty());
+        RealRebuild recovery = realRebuild();
+        hangTwice();
+        recoverOnTheInputThread();
+        assertEquals(Arrays.asList("reset", "configure", "rebuild"), recovery.steps);
+        assertNoLowLatencyKeys(renderer);
+        assertTrue(hungKeys(MTK_DV_AV1, HdrFormatPolicy.MIME_DOLBY_VISION).contains("low-latency=1"));
+        releaseDecoder(renderer);
+
+        prefs.av1LowLatencyMode = PreferenceConfiguration.AV1_LOW_LATENCY_OFF;
+        renderer = dolbyVisionAv1StreamWithVendorKeys();
+        MediaFormat off = ReflectionHelpers.getField(renderer, "configuredFormat");
+        assertEquals(HdrFormatPolicy.MIME_DOLBY_VISION, off.getString(MediaFormat.KEY_MIME));
+        assertNoLowLatencyKeys(renderer);
+        assertEquals("off (av1_off)", MediaCodecOverlayReport.describeVendor(renderer));
+    }
+
+    // A record of vendor keys only, as every one up to 8.0.1: the decoder ran well with Android's flag and
+    // keeps it, until it hangs with that as well.
+    @Test
+    public void aDecoderOfAnOlderRecordLosesAndroidsFlagOnlyOnceItHangsWithThatToo() {
+        List<String> vendorOnly = Collections.singletonList("vendor.mtk.vdec.low-latency.mode=1");
+        VendorKeyHangs.record(activity.get(), VendorKeyHangs.key(MTK_HEVC, HEVC), vendorOnly);
+        renderer = streamWithVendorKeys(MTK_HEVC, HEVC);
+        MediaFormat format = ReflectionHelpers.getField(renderer, "configuredFormat");
+        assertEquals(Collections.emptyList(), vendorKeys(format));
+        assertEquals(1, format.getInteger(MediaFormat.KEY_LOW_LATENCY));
+
+        RealRebuild recovery = realRebuild();
+        hangTwice();
+        recoverOnTheInputThread();
+        assertEquals(Arrays.asList("reset", "configure", "rebuild"), recovery.steps);
+        assertNoLowLatencyKeys(renderer);
+        assertEquals(Arrays.asList("low-latency=1", "vendor.mtk.vdec.low-latency.mode=1"), hungKeys(MTK_HEVC, HEVC));
+        assertEquals(hungKeys(MTK_HEVC, HEVC), recordAfter(MTK_HEVC, HEVC, 600, 10_000));
+    }
+
+    @Test
+    public void aDecoderWithOnlyAndroidsFlagIsSetUpWithoutItAfterASecondHang() {
         renderer = streamWithVendorKeys("c2.android.hevc.decoder", HEVC);
         assertEquals(Collections.emptyList(), ReflectionHelpers.getField(renderer, "lowLatencyKeysVendor"));
+        RealRebuild recovery = realRebuild();
+        hangTwice();
+        recoverOnTheInputThread();
+        assertEquals(Arrays.asList("reset", "configure", "rebuild"), recovery.steps);
+        assertNoLowLatencyKeys(renderer);
+        assertTrue(log.toString(), log.contains("Decoder c2.android.hevc.decoder gets no low-latency keys: it hung with" +
+                " them (low-latency=1)"));
+        assertTrue(terminated.isEmpty());
+    }
+
+    private static void assertNoLowLatencyKeys(MediaCodecDecoderRenderer stream) {
+        MediaFormat format = ReflectionHelpers.getField(stream, "configuredFormat");
+        assertFalse(format.toString(), format.containsKey(MediaFormat.KEY_LOW_LATENCY));
+        assertEquals(Collections.emptyList(), vendorKeys(format));
+    }
+
+    @Test
+    public void aDecoderWhoseFormatHasNoLowLatencyKeysEndsTheStreamAsBefore() {
+        // The HEVC setting is Off, so there is nothing to leave out.
+        prefs.disableHevcLowLatency = true;
+        renderer = streamWithVendorKeys("c2.android.hevc.decoder", HEVC);
+        assertNoLowLatencyKeys(renderer);
         RealRebuild recovery = realRebuild();
         FailingCodec.released = false;
         assertFalse(fetch());
@@ -540,7 +686,7 @@ public class DecoderFailureVendorKeysTest {
         // Once HEVC ran well so, it is recorded; the Dolby Vision decoder never ran without its keys.
         assertNotNull(recordAfter(MTK_HEVC, HEVC, 600, 10_000));
         assertNull(VendorKeyHangs.recorded(activity.get(), VendorKeyHangs.key(MTK_DV, HdrFormatPolicy.MIME_DOLBY_VISION)));
-        // Nothing left to drop: a later hang is reset as any decoder's, never set up without keys again.
+        // Having run well, it gets the reset any decoder's first hang gets.
         assertFalse(fetch());
         recoverOnTheInputThread();
         assertEquals(Arrays.asList("reset", "configure", "rebuild", "reset", "configure", "rebuild", "reset", "configure"),
@@ -548,7 +694,7 @@ public class DecoderFailureVendorKeysTest {
         assertTrue(terminated.isEmpty());
     }
 
-    // The vendor keys this decoder took no input with, which it runs without, or null.
+    // The low-latency keys this decoder hung with, which it runs without, or null.
     private List<String> hungKeys(String decoderName, String mime) {
         Object hung = ((java.util.Map<?, ?>) ReflectionHelpers.getField(renderer, "hungKeys"))
                 .get(VendorKeyHangs.key(decoderName, mime));
@@ -580,11 +726,10 @@ public class DecoderFailureVendorKeysTest {
 
         renderer = streamWithVendorKeys(MTK_HEVC, HEVC);
         assertEquals(Collections.emptyList(), vendorKeys(ReflectionHelpers.getField(renderer, "configuredFormat")));
-        // Nothing left to drop: a hang there is reset and ends the stream as for any decoder.
         assertEquals(Collections.emptyList(), ReflectionHelpers.getField(renderer, "lowLatencyKeysVendor"));
-        assertTrue(log.toString(), log.contains("Decoder " + MTK_HEVC + " gets no vendor low-latency keys: it took" +
-                " no input with them in an earlier stream (" + String.join(", ", hung) +
-                "); an app or system update tries them again"));
+        assertTrue(log.toString(), log.contains("Decoder " + MTK_HEVC + " gets no vendor low-latency keys: it hung" +
+                " with them in an earlier stream (" + String.join(", ", hung) +
+                "); a system update tries them again"));
         releaseDecoder(renderer);
 
         // Another decoder of the same kind keeps them, as does the same name for another format.
@@ -595,7 +740,7 @@ public class DecoderFailureVendorKeysTest {
         assertFalse(vendorKeys(ReflectionHelpers.getField(renderer, "configuredFormat")).isEmpty());
         releaseDecoder(renderer);
 
-        // An app or system update gives them back.
+        // A system update gives them back.
         activity.get().getSharedPreferences(VendorKeyHangs.PREFS, 0).edit()
                 .putString(VendorKeyHangs.STAMP, "1|an older build").commit();
         renderer = streamWithVendorKeys(MTK_HEVC, HEVC);
@@ -620,9 +765,17 @@ public class DecoderFailureVendorKeysTest {
         });
     }
 
+    // The same on AV1, profile 10.
+    private MediaCodecDecoderRenderer dolbyVisionAv1StreamWithVendorKeys() {
+        return streamWithVendorKeys(MoonBridge.VIDEO_FORMAT_AV1_MAIN10, stream -> {
+            ReflectionHelpers.setField(stream, "announcedHdrFormat", HdrFormatPolicy.DOLBY_VISION_AV1);
+            ReflectionHelpers.setField(stream, "dolbyVisionAv1Decoder", decoder(MTK_DV_AV1, HdrFormatPolicy.MIME_DOLBY_VISION));
+            ReflectionHelpers.setField(stream, "av1Decoder", decoder("c2.mtk.av1.decoder", AV1));
+        });
+    }
+
     private MediaCodecDecoderRenderer streamWithVendorKeys(int videoFormat,
                                                            java.util.function.Consumer<MediaCodecDecoderRenderer> decoders) {
-        PreferenceConfiguration prefs = new PreferenceConfiguration();
         MediaCodecDecoderRenderer stream = new MediaCodecDecoderRenderer(activity.get(), prefs, crashes::add, 0,
                 false, false, "", null);
         ReflectionHelpers.setField(stream, "videoFormat", videoFormat);

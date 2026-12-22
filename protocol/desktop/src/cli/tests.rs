@@ -395,6 +395,14 @@ fn moonlight_qt_options_change_one_streams_settings_as_moonlight_qt_does() {
     assert!(settings.prefer_yuv444);
     assert_eq!(settings.mouse_mode, MouseMode::Absolute);
     assert!(settings.capture_system_keys && !settings.system_keys_fullscreen_only);
+    // It asks for Smoothest video from the default too.
+    let mut settings = Settings::default();
+    StreamOptions {
+        frame_pacing: Some(true),
+        ..Default::default()
+    }
+    .apply(&mut settings);
+    assert_eq!(settings.frame_pacing, FramePacing::Smoothness);
     // A pacing already chosen that waits for the refresh stays; off is the lowest latency.
     let mut settings = Settings {
         frame_pacing: FramePacing::CapFps,
@@ -452,6 +460,20 @@ fn hosts_match_by_uuid_then_name_or_alias() {
         "an empty UUID matches nothing"
     );
     assert!(find_host(hosts(), "Garage").unwrap_err().contains("Garage"));
+}
+
+#[test]
+fn cli_selects_the_exact_local_service_key() {
+    let hosts = || {
+        [
+            entry(1, "pc", "PC", None, true),
+            entry(2, "pc#123", "PC", None, true),
+            entry(3, "PC#123", "PC", None, true),
+        ]
+    };
+    assert_eq!(find_host(hosts(), "pc"), Ok(1));
+    assert_eq!(find_host(hosts(), "PC#123"), Ok(3));
+    assert!(find_host(hosts(), "Pc#123").is_err());
 }
 
 #[test]
@@ -539,11 +561,13 @@ fn seen(answered: bool, apps: AppsSeen) -> Seen {
             answered,
             paired: true,
             offline: None,
+            can_wake: false,
             running: None,
             confirms_replacement: false,
             apps,
         }),
         message: None,
+        waking: false,
         busy: false,
         confirming: false,
     }
@@ -716,6 +740,84 @@ fn a_message_or_an_unreachable_pc_fails_the_start_at_once() {
     assert_eq!(
         c.next(&offline),
         Step::Fail("the PC pc cannot be reached: connection refused".into())
+    );
+}
+
+/// The PC as [`seen`], asleep at an address it can be woken at.
+fn asleep(waking: bool) -> Seen {
+    let mut seen = seen(false, AppsSeen::NotLoaded);
+    let host = seen.host.as_mut().unwrap();
+    host.offline = Some("timed out".into());
+    host.can_wake = true;
+    seen.waking = waking;
+    seen
+}
+
+#[test]
+fn a_sleeping_pc_is_woken_once_and_the_app_starts_when_it_answers() {
+    let mut c = cli(Some("Steam"), true);
+    assert_eq!(c.next(&asleep(false)), Step::Wake(7));
+    // Waking takes longer than an awake PC gets to answer; its own limit counts.
+    c.started = Instant::now() - START_LIMIT - Duration::from_secs(1);
+    assert_eq!(c.next(&asleep(true)), Step::Wait);
+    assert_eq!(c.next(&seen(false, AppsSeen::NotLoaded)), Step::Wait);
+    assert_eq!(c.next(&seen(true, AppsSeen::NotLoaded)), Step::LoadApps(7));
+    let apps = AppsSeen::Loaded(vec![app(1, "", "Steam")]);
+    assert_eq!(c.next(&seen(true, apps)), Step::Launch(7, 1, false));
+}
+
+#[test]
+fn a_wake_that_fails_or_is_cancelled_ends_the_start() {
+    let mut c = cli(Some("Steam"), true);
+    assert_eq!(c.next(&asleep(false)), Step::Wake(7));
+    let failed = Seen {
+        message: Some("The PC did not wake up: no answer".into()),
+        ..asleep(false)
+    };
+    assert_eq!(
+        c.next(&failed),
+        Step::Fail("The PC did not wake up: no answer".into())
+    );
+    // Without a word of its own, the PC still cannot be reached: it is not woken again.
+    let mut c = cli(Some("Steam"), true);
+    assert_eq!(c.next(&asleep(false)), Step::Wake(7));
+    assert_eq!(
+        c.next(&asleep(false)),
+        Step::Fail("the PC pc cannot be reached: timed out".into())
+    );
+    let mut c = cli(Some("Steam"), true);
+    assert_eq!(c.next(&asleep(false)), Step::Wake(7));
+    assert_eq!(c.next(&asleep(true)), Step::Wait);
+    c.cancel();
+    assert_eq!(c.next(&asleep(false)), Step::Close);
+}
+
+#[test]
+fn a_start_can_be_given_up_before_anything_was_asked_for() {
+    let mut c = cli(Some("Steam"), true);
+    assert!(c.waits(), "from its first moment");
+    c.cancel();
+    assert!(c.waits(), "the launcher has nothing to cancel yet");
+    c.give_up();
+    assert!(!c.waits());
+    assert_eq!(c.next(&seen(false, AppsSeen::NotLoaded)), Step::Close);
+
+    let mut c = cli(Some("Steam"), false);
+    let loaded = AppsSeen::Loaded(vec![app(1, "", "Steam")]);
+    assert_eq!(c.next(&seen(true, loaded)), Step::Launch(7, 1, false));
+    assert!(c.waits());
+    c.streaming_began();
+    c.give_up();
+    assert!(!c.waits() && !c.stream_ended(None));
+}
+
+#[test]
+fn a_second_screen_never_wakes_the_pc_of_the_stream_it_joins() {
+    let mut c = cli(Some("Running game"), true);
+    c.launch.join = Some(9);
+    assert_eq!(
+        c.next(&asleep(false)),
+        Step::Fail("the PC pc cannot be reached: timed out".into())
     );
 }
 
@@ -996,6 +1098,7 @@ fn second_screen_join_launches_immediately_via_host_seen_without_waiting_for_app
                 identity: true,
                 host: Some(host_seen),
                 message: None,
+                waking: false,
                 busy: false,
                 confirming: false,
             }),

@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+use nightjar_policy::away::{Advice, PathFailure, Readiness};
 use nightjar_policy::game_info::cache::Facts;
 use nightjar_policy::game_info::job::Game as FactsGame;
 use nightjar_policy::game_info::names;
+use nightjar_policy::hosts::{PairFailureKind, invite_pc_reason, pc_pairing_reason};
 use nightjar_policy::http::native_api::library::Library;
 use nightjar_policy::http::native_api::session::Session;
 use nightjar_policy::http::{
@@ -163,6 +165,17 @@ pub struct HubStateView {
 }
 
 impl Native {
+    /// The PC's live library says a game runs, also another device's: serverinfo names that one to
+    /// its owner alone.
+    pub fn library_running(&self) -> bool {
+        self.library_live
+            && self.error.is_none()
+            && self
+                .library
+                .as_ref()
+                .is_some_and(|library| library.games.iter().any(|game| game.running))
+    }
+
     /// Whether this device may end games on the PC (the host's `host_control` permission);
     /// unknown counts as no.
     pub fn host_control(&self) -> bool {
@@ -215,6 +228,10 @@ pub struct Host {
     pub classic_apps: Option<Arc<config::ClassicApps>>,
     pub classic: Option<Arc<Library>>,
     pub error: Option<String>,
+    /// What to do about the PC while it is offline and this device is on another network.
+    pub away_advice: Option<Advice>,
+    /// Whether the paired PC is set up for playing away from home, once something is known of it.
+    pub away_readiness: Option<Readiness>,
     pub checking: bool,
     pub via_remote: Option<String>,
     pub path_override: Option<InternetPath>,
@@ -242,6 +259,8 @@ impl Host {
             classic_apps: None,
             classic: None,
             error: None,
+            away_advice: None,
+            away_readiness: None,
             checking: false,
             via_remote: None,
             path_override: None,
@@ -745,7 +764,8 @@ pub fn launch_target(host: &Host, app_id: i32, resume: bool) -> LaunchApp {
     }
 }
 
-fn running_app_unlisted(host: &Host, app_id: i32) -> App {
+/// The game the PC runs, as its answer names it, where its list does not have it.
+pub fn running_app_unlisted(host: &Host, app_id: i32) -> App {
     App {
         name: crate::ui::at_sentence_start(&crate::ui::running_name(host)),
         id: app_id,
@@ -777,6 +797,20 @@ pub const PAIR_IN_PROGRESS: &str = en(
 pub const PAIR_DECLINED: &str = en(
     "The PC ended the pairing, for example because the PIN was not entered in time. Start pairing again and enter the new PIN on the PC.",
 );
+/// `advice`, one of the texts here, for a pairing that ended as `kind`, with the PC's own `words`
+/// (`HostClient::take_pairing_refusal`): quoted instead of the advice when they say what to do,
+/// after it when they don't, like another host's "pairing is disabled".
+pub fn pair_failure_text(advice: &str, kind: PairFailureKind, words: Option<String>) -> String {
+    let Some(reason) = words.and_then(|words| pc_pairing_reason(kind, &words)) else {
+        return advice.into();
+    };
+    let says = trf("The PC says: “{}”", &[&reason.text]);
+    if reason.complete {
+        says
+    } else {
+        format!("{}\n\n{says}", tr(advice))
+    }
+}
 pub const PAIR_UNVERIFIED: &str = en(
     "The PC failed its identity check, so nothing was paired. Another device on this network may be posing as your PC: pair only on a network you trust.",
 );
@@ -792,8 +826,20 @@ pub const PORT_INVALID: &str =
     en("Use a port from 1 to 65535, or remove the port to use the default.");
 pub const CLIPBOARD_NO_LINK: &str = en("Copy a pairing link from the PC, then paste it here.");
 pub const INVITE_INVALID: &str = en("This is not a Nightjar invite link");
+pub const CODE_INVALID: &str =
+    en("This is not a valid pairing code. Show a new QR code on the PC and scan it again.");
+pub const NOT_A_PAIRING_CODE: &str = en("This QR code is not a pairing code from a PC.");
+pub const NO_CAMERA: &str = en("The camera could not start. Type the PC’s address instead.");
+pub const CAMERA_NOT_ALLOWED: &str = en(
+    "Scanning needs the camera. Allow it for Nightjar in Settings › Privacy & Security › Camera, or type the PC’s address.",
+);
 
-pub fn invite_error(error: &str) -> String {
+/// `failure` is what `error` says about the way to the PC. An invite whose PC was not reached is
+/// not spent, so these say what to do before opening it again.
+pub fn invite_error(error: &str, failure: PathFailure) -> String {
+    if let Some(reason) = invite_pc_reason(error) {
+        return trf("The PC says: “{}”", &[&reason]);
+    }
     const KNOWN: [&str; 4] = [
         en("This is not a Nightjar invite link"),
         en("This invite has expired. Ask for a new one."),
@@ -805,6 +851,16 @@ pub fn invite_error(error: &str) -> String {
     KNOWN
         .iter()
         .find(|known| **known == error)
+        .copied()
+        .or(match failure {
+            PathFailure::PcSilent => Some(en(
+                "The PC this invite is for didn’t answer. Ask your friend to check that it’s on, awake and online, then open the invite again. It hasn’t been used up.",
+            )),
+            PathFailure::NetworkBlocks => Some(en(
+                "No direct connection to your friend’s PC is possible from this network. Try another network or a phone’s hotspot, then open the invite again. It hasn’t been used up.",
+            )),
+            PathFailure::Unknown => None,
+        })
         .map_or_else(|| error.to_owned(), |known| tr(known).to_owned())
 }
 
@@ -838,9 +894,7 @@ pub const PC_POWER_NOT_ALLOWED: &str = en(
 pub const PC_POWER_BUSY: &str =
     en("The PC cannot do this right now. Close games and streams on it, then try again.");
 pub const PAIRING_NOT_ALLOWED: &str = en("Needs Approve new devices on the PC’s Devices page.");
-pub const ANOTHER_PC_ANSWERS: &str = en(
-    "Another PC or program answers at this PC’s address. If this PC was set up again, remove it and add it again.",
-);
+pub use nightjar_desktop_config::failure_text::ANOTHER_PC_ANSWERS;
 
 /// What was typed or pasted in Add PC.
 #[derive(Debug, PartialEq)]
@@ -864,6 +918,16 @@ pub fn parse_entry(text: &str) -> Result<Entry, &'static str> {
             config::AddressError::Host => ADDRESS_INVALID,
             config::AddressError::Port => PORT_INVALID,
         })
+}
+
+/// Why a scanned QR code is none Add PC can use, `None` for a pairing or invite link. Unlike typed
+/// text, the code of a poster or a Wi-Fi network is never taken for a PC's name.
+pub fn scanned_code_refusal(text: &str) -> Option<&'static str> {
+    match parse_entry(text) {
+        Ok(Entry::Link(_) | Entry::Invite(_)) => None,
+        Err(LINK_INVALID | INVITE_INVALID) => Some(CODE_INVALID),
+        _ => Some(NOT_A_PAIRING_CODE),
+    }
 }
 
 pub fn parse_link(text: &str) -> Result<Box<PairingUri>, &'static str> {
@@ -896,8 +960,14 @@ pub mod tests {
     }
 
     pub fn native_info() -> nightjar_policy::http::ServerInfo {
+        native_info_with("")
+    }
+
+    /// [`native_info`] with more elements in its answer.
+    pub fn native_info_with(more: &str) -> nightjar_policy::http::ServerInfo {
         let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><RustHostVersion>3.0.0</RustHostVersion><NativeApiVersion>1</NativeApiVersion><Permission>100859904</Permission></root>";
-        nightjar_policy::http::ServerInfo::parse(xml, 47989).unwrap()
+        let xml = xml.replace("</root>", &format!("{more}</root>"));
+        nightjar_policy::http::ServerInfo::parse(&xml, 47989).unwrap()
     }
 
     pub fn info_lands(

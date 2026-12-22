@@ -136,7 +136,7 @@ pub(crate) const HEADROOM_ONLY: i32 = 0x4844;
 /// once, when the app starts and no HDR is on the screen yet (1.2 of a possible 8), and maps every
 /// HDR picture into that: white at little more than half its brightness, and flat highlights.
 #[cfg(target_os = "ios")]
-pub(crate) fn follow_headroom(window: *mut SDL_Window) {
+pub(crate) fn follow_headroom(window: *mut SDL_Window, info: &ios_bridge::DisplayInfo) {
     thread_local!(static LOOKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
     if !ios_bridge::known_foldable()
         || LOOKED
@@ -146,9 +146,7 @@ pub(crate) fn follow_headroom(window: *mut SDL_Window) {
         return;
     }
     LOOKED.set(Some(std::time::Instant::now()));
-    let Some(info) = ios_bridge::display_info(ios_bridge::uikit_window(window)) else {
-        return;
-    };
+    // Use this frame's display sample, including the latest headroom.
     // SAFETY: live SDL window on the main thread; the event is plain data.
     unsafe {
         let props = SDL_GetWindowProperties(window);
@@ -916,6 +914,23 @@ pub(crate) fn relaunch_when_closed() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Deletes what iOS's file picker copied for earlier runs (`ios_bridge::pick_files`): it puts the
+/// copies into folders ending in `-Inbox` in the app's temporary folder and leaves them there, and a
+/// sent video would take its size on the device a second time.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn clear_picked_copies(temp: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().ends_with("-Inbox")
+            && let Err(e) = std::fs::remove_dir_all(entry.path())
+        {
+            eprintln!("nightjar: clearing copies of sent files failed: {e}");
+        }
+    }
+}
+
 /// Sets SDL hints, resolves Linux KMS/desktop backend selection, and initializes SDL subsystems.
 pub(crate) fn init_sdl() -> Result<(), String> {
     sdl::set_hint(SDL_HINT_APP_NAME, c"Nightjar");
@@ -937,6 +952,8 @@ pub(crate) fn init_sdl() -> Result<(), String> {
         sdl::set_hint(SDL_HINT_RETURN_KEY_HIDES_IME, c"1");
         ios_bridge::start_network_monitor();
     }
+    #[cfg(target_os = "ios")]
+    clear_picked_copies(&std::env::temp_dir());
     // The Siri Remote drives the launcher with its keys (arrows, Return, Escape for Menu). As a
     // joystick it would also reach the PC as a second controller, a DualSense nobody holds.
     #[cfg(target_os = "tvos")]

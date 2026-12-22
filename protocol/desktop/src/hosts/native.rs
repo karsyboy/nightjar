@@ -94,12 +94,12 @@ impl Hosts {
         if !self.run_on(id, Lane::Asked, move || {
             let result = client_for(&identity, &record, &record.address).and_then(|client| {
                 let (capabilities, library) = if full {
+                    let caps = client
+                        .native_capabilities_with_files()
+                        .map_err(|e| describe(&e))?;
+                    record.check_server_id(&caps.capabilities.host.unique_id)?;
                     (
-                        Some(
-                            client
-                                .native_capabilities_with_files()
-                                .map_err(|e| describe(&e))?,
-                        ),
+                        Some(caps),
                         Some(client.library().map_err(|e| describe(&e))?),
                     )
                 } else {
@@ -216,10 +216,12 @@ impl Hosts {
 
     /// Whether this PC currently offers paired Work controller workspace sync: online, paired,
     /// and its latest native capabilities list `workstation.workspaces.v1` with live View
-    /// streams. Other gaming grants alone never enable it.
+    /// streams. Other gaming grants alone never enable it, and neither does a device without windows
+    /// for it.
     pub fn offers_workstation_workspaces(&self, id: u64) -> bool {
         self.get(id).is_some_and(|host| {
-            host.reach == Reach::Online
+            nightjar_desktop_ui::device::HAS_WINDOWS
+                && host.reach == Reach::Online
                 && host.paired()
                 && host.native.work_offered
                 && host.native.error.is_none()
@@ -278,9 +280,11 @@ impl Hosts {
         let client =
             client_for(&identity, &record, &record.address).map_err(Error::InvalidIdentity)?;
         // The PC list can outlive a Work attachment. Recheck before sending its token.
-        if !client
-            .native_capabilities_with_files()?
-            .offers_workstation_workspaces()
+        let caps = client.native_capabilities_with_files()?;
+        if record
+            .check_server_id(&caps.capabilities.host.unique_id)
+            .is_err()
+            || !caps.offers_workstation_workspaces()
         {
             return Err(Error::workspace_access_lost());
         }
@@ -293,7 +297,8 @@ impl Hosts {
     /// (`Feature::WorkstationControl`) with live View streams permission.
     pub fn offers_workstation_control(&self, id: u64) -> bool {
         self.get(id).is_some_and(|host| {
-            host.reach == Reach::Online
+            nightjar_desktop_ui::device::HAS_WINDOWS
+                && host.reach == Reach::Online
                 && host.paired()
                 && host.native.work_offered
                 && host.native.error.is_none()
@@ -779,6 +784,7 @@ impl Hosts {
         self.spawn("host-action", move || {
             let result = client_for(&identity, &record, &record.address).and_then(|client| {
                 let info = client.server_info_https().map_err(|e| describe(&e))?;
+                record.check_server_id(&info.unique_id)?;
                 let apps = client.app_list(&info.capabilities).map_err(|e| describe(&e))?;
                 if !apps.iter().any(|app| app.id == request.app_id && app.uuid == request.app_uuid && app.control == control) {
                     return Err(en("The PC action changed. Refresh the library and try again.").into());

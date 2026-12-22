@@ -30,7 +30,7 @@ impl Streaming {
                         self.show_toast(text);
                     }
                 }
-                Notice::HistogramFailed(text) => {
+                Notice::HistogramFailed(text) | Notice::DecoderChanged(text) => {
                     if !self.settings.hide_connection_warnings {
                         self.show_toast(text);
                     }
@@ -288,7 +288,11 @@ impl Streaming {
                         self.hardware = result.ok();
                     }
                 }
-                Notice::Stage(_) | Notice::Reconnecting(_) | Notice::Started => {}
+                Notice::Stage(_)
+                | Notice::JoinWaits
+                | Notice::Reconnecting(_)
+                | Notice::WaitingFor(_)
+                | Notice::Started => {}
             }
         }
         self.poll_guests();
@@ -310,15 +314,15 @@ impl Streaming {
             self.menu_visible,
             self.curtain_down(),
             virtual_keyboard_open || self.radial_wheel_visible,
-            self.focused,
+            self.pads_focused(),
             self.settings.background_controllers,
         );
         let sc26_action = pads.poll_sc26_handle_with_local_actions(
             sc26_input.as_ref(),
             sc26_send_live,
-            local_controller_action_allowed(self.focused),
+            local_controller_action_allowed(self.pads_focused()),
         );
-        match local_controller_action(sc26_action, self.focused) {
+        match local_controller_action(sc26_action, self.pads_focused()) {
             Some(Action::Quit) => self.exit = Some(Exit::User),
             Some(Action::Menu) => self.guide_menu = true,
             _ => {}
@@ -364,7 +368,8 @@ impl Streaming {
             && self.settings.controllers
             && self.facts.role != AppRole::RemoteMonitor
             && !self.menu_visible
-            && (self.focused || (self.settings.background_controllers && !self.curtain_down()))
+            && (self.pads_focused()
+                || (self.settings.background_controllers && !self.curtain_down()))
         {
             // Only while a Guide press is pending: otherwise no input lock or control-thread wake per loop.
             if pads.guide_waiting() {
@@ -373,7 +378,7 @@ impl Streaming {
                 let mut triggered = false;
                 self.session
                     .input(|q| triggered = pads.guide_tick_mode(now, suppress_host, q));
-                self.guide_menu |= local_guide_menu_allowed(triggered, self.focused);
+                self.guide_menu |= local_guide_menu_allowed(triggered, self.pads_focused());
             }
             self.guide_waiting = pads.guide_waiting();
         } else {
@@ -414,7 +419,7 @@ impl Streaming {
         if self.settings.controllers
             && self.facts.role != AppRole::RemoteMonitor
             && !self.menu_visible
-            && (self.focused || self.settings.background_controllers)
+            && (self.pads_focused() || self.settings.background_controllers)
             && pads.mouse_active()
         {
             self.session
@@ -615,9 +620,17 @@ impl Streaming {
                 );
             }
             ControlEvent::Roam(event) => eprintln!("nightjar: {event}"),
-            ControlEvent::TextInput(notice) if crate::ios_bridge::known_foldable() => {
-                self.text_field.notice_on_duo(&notice)
+            #[cfg(target_os = "ios")]
+            ControlEvent::TextInput(notice) => {
+                if self.facts.text_input && self.settings.keyboard_follows_text_fields {
+                    self.text_field.notice_ios(
+                        &notice,
+                        crate::ios_bridge::known_foldable(),
+                        text_field::request(true, &self.plan.info.capabilities).field_rect,
+                    );
+                }
             }
+            #[cfg(not(target_os = "ios"))]
             ControlEvent::TextInput(notice) => self.text_field.notice(&notice),
             ControlEvent::ClipboardSync(frame) => {
                 if let Some(step) = self

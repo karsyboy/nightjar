@@ -1,7 +1,7 @@
 //! Split screen on display planes (`nightjar_policy::split_screen`, `stream::split`): the side
 //! that presents keeps the planes, and the other side's pictures go on a second picture plane of
 //! the same CRTC (`plan::split_candidates`), put out in the same atomic commit as its own. Both
-//! sides' pictures are the GPU's own VA-API surfaces, so neither is copied or drawn.
+//! sides' pictures are the decoder's own DMA-BUFs, so neither is copied or drawn.
 //!
 //! The second plane takes pictures of the format the planes were chosen for; a picture of
 //! another one gives the planes up, and both sides are drawn by the renderer. A commit that
@@ -30,6 +30,8 @@ impl SplitWish {
     ) -> plan::PlaneRect {
         let r = policy::side_rects((size.0 as i32, size.1 as i32), self.layout)[side.index()];
         plan::PlaneRect {
+            src_x: 0,
+            src_y: 0,
             src_w: picture.0,
             src_h: picture.1,
             crtc_x: r.x,
@@ -71,6 +73,8 @@ impl PeerPlane {
             next_fb: 0,
             shown_fb: 0,
             rect: plan::PlaneRect {
+                src_x: 0,
+                src_y: 0,
                 src_w: 1,
                 src_h: 1,
                 crtc_x: 0,
@@ -197,15 +201,15 @@ impl Scanout {
             .ok_or("the other side's picture is not a decoded frame")?;
         let export = frame
             .dmabuf()
-            .ok_or("the other side's picture is not a VA-API DMA-BUF export")?;
+            .ok_or("the other side's picture has no DMA-BUF export")?;
         let info = frame.info();
         let visible = decoded.visible.unwrap_or((info.width, info.height));
-        let (key, generation) = (
-            FbKey {
-                surface: export.surface(),
-            },
-            export.generation(),
-        );
+        // As `prepare_inner`'s.
+        let key = match export.prime_inodes {
+            Some(pair) => FbKey::Prime(pair, export.descriptor()?.objects[0].drm_format_modifier),
+            None => FbKey::Vaapi(export.surface()),
+        };
+        let generation = export.generation();
         if peer.generation != Some(generation) {
             peer.retired
                 .extend(peer.fbs.take_all().into_iter().map(|(fb, _)| fb));

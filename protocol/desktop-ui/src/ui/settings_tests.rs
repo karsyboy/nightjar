@@ -96,8 +96,7 @@ fn the_list_is_simple_first_and_more_settings_unfolds_the_rest() {
         let mut f = fresh_settings(width);
         assert_eq!(f.l.settings_view.section, "Essentials", "at {width}");
         assert!(
-            shows(&f, "Blanket defaults")
-                && shows(&f, "Applies to every PC and game unless overridden")
+            shows(&f, "Essentials") && shows(&f, "Applies to every PC and game unless overridden")
         );
         assert!(!shows(&f, "Manage profiles") && !shows(&f, "Stream smoothness"));
         assert_eq!(
@@ -107,6 +106,9 @@ fn the_list_is_simple_first_and_more_settings_unfolds_the_rest() {
                 "fps",
                 "bitrate_kbps",
                 "hdr",
+                "lower_bitrate",
+                "codec",
+                "frame_pacing",
                 "controllers",
                 "audio"
             ]
@@ -269,6 +271,7 @@ fn more_settings_is_remembered_but_a_link_or_search_unfold_is_not() {
         settings_more_sections: vec!["Video".into()],
         setup_card_host: Some(7),
         setup_card_seen: true,
+        control_center_opened: true,
         fps: 120,
         ..Settings::default()
     };
@@ -289,6 +292,7 @@ fn more_settings_is_remembered_but_a_link_or_search_unfold_is_not() {
             true
         )
     );
+    assert!(reset.control_center_opened);
 }
 
 #[test]
@@ -1574,9 +1578,9 @@ fn up_and_down_cross_between_the_chips_and_the_rows() {
 }
 
 /// On a TV (`Launcher::tv`, the webOS app) Settings leaves out what only the desktop app does with
-/// a stream: Display & image, Advanced and Debug have no entry, Mouse & keyboard keeps only Mouse
-/// mode and Send system keys, and a section the TV keeps draws its rows without the desktop's own
-/// (Streaming without Reconnect automatically).
+/// a stream: Advanced and Debug have no entry, Display & image keeps only the PC's display, Mouse &
+/// keyboard what a TV stream follows, and a section the TV keeps draws its rows without the
+/// desktop's own (Streaming without Seamless network roaming).
 #[test]
 fn a_tv_leaves_out_the_settings_only_the_desktop_uses() {
     let mut f = settings_with(Settings::default());
@@ -1590,7 +1594,7 @@ fn a_tv_leaves_out_the_settings_only_the_desktop_uses() {
     f.l.tv = true;
     f.settle();
     let entries = rail_entries(&f);
-    for gone in ["Display & image", "Advanced", "Debug"] {
+    for gone in ["Advanced", "Debug"] {
         assert!(!entries.contains(&gone), "{gone} is listed: {entries:?}");
     }
     assert!(
@@ -1601,22 +1605,49 @@ fn a_tv_leaves_out_the_settings_only_the_desktop_uses() {
     );
     let keys = setting_keys(&f);
     assert!(
-        !keys.contains(&"auto_reconnect")
+        !keys.contains(&"client_roaming")
+            && keys.contains(&"network_grace_ms")
+            && keys.contains(&"auto_reconnect")
             && keys.contains(&"overlay")
             && keys.contains(&"hide_connection_warnings"),
         "{keys:?}"
     );
+    in_section(&mut f, "Controller");
+    open_folds(&mut f);
+    let pad_keys = setting_keys(&f);
+    assert!(
+        pad_keys.contains(&"emulated_controller") && !pad_keys.contains(&"usb_forwarding"),
+        "{pad_keys:?}"
+    );
+    in_section(&mut f, "Display & image");
+    open_folds(&mut f);
+    let display_keys = setting_keys(&f);
+    assert!(
+        display_keys.contains(&"host_display") && display_keys.contains(&"virtual_display_dpi"),
+        "{display_keys:?}"
+    );
+    for key in display_keys {
+        assert!(
+            matches!(
+                key,
+                "host_display" | "virtual_display_scale" | "virtual_display_dpi"
+            ),
+            "{key} does nothing on a TV"
+        );
+    }
     in_section(&mut f, "Mouse & keyboard");
     open_folds(&mut f);
     let mk_keys = setting_keys(&f);
-    assert!(
-        mk_keys.contains(&"mouse_mode") && mk_keys.contains(&"capture_system_keys"),
-        "TV Mouse & keyboard should show mouse_mode and capture_system_keys: {mk_keys:?}"
-    );
-    for desktop_only in [
-        "clipboard_sync",
+    for kept in [
+        "mouse_mode",
         "mouse_speed",
         "mouse_nav_buttons",
+        "capture_system_keys",
+    ] {
+        assert!(mk_keys.contains(&kept), "{kept} is missing: {mk_keys:?}");
+    }
+    for desktop_only in [
+        "clipboard_sync",
         "right_alt_as_meta",
         "swap_macos_modifiers",
     ] {
@@ -1810,6 +1841,8 @@ fn settings_scope_screenshots() {
         }
         f.settle();
         if name == "customize" {
+            // Below the rows at this height; a PC's menu and a game's page lead there too.
+            f.scroll_to_end();
             click_text(&mut f, "Customize for one PC or game");
         } else if name == "manual" {
             f.l.settings.bitrate_kbps = 40_000;

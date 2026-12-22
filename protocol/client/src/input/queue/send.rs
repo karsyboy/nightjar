@@ -8,6 +8,7 @@ use rubylight_protocol::pen;
 
 use super::{
     Entry, GFE_CONTROLLERS, InputError, InputQueue, MAX_MOTION_TYPES, Pending, WHEEL_DELTA,
+    is_mouse_entry,
 };
 use crate::control::negotiation::feature;
 use crate::control::wire::Delivery;
@@ -113,28 +114,27 @@ impl InputQueue {
                 height: height.wrapping_sub(1),
             };
             if due && self.try_send_direct(&event, 0) {
-                if self.absolute_dirty {
-                    if let Some(pos) = self
-                        .entries
-                        .iter()
-                        .position(|e| matches!(e, Entry::AbsoluteMouse))
-                    {
-                        self.entries.remove(pos);
-                    }
-                    self.absolute_dirty = false;
+                if let Some(pos) = self
+                    .entries
+                    .iter()
+                    .position(|e| matches!(e, Entry::AbsoluteMouse(_)))
+                {
+                    self.entries.remove(pos);
                     self.mouse_timer_armed = false;
                 }
                 self.last_mouse = Some(now);
                 return Ok(());
             }
         }
-        self.absolute = (x, y, width, height);
-        if self.absolute_dirty {
-            Ok(())
-        } else {
-            self.offer(Entry::AbsoluteMouse)
-                .inspect(|_| self.absolute_dirty = true)
+        // Only a position nothing from the mouse follows takes the newer one: a click behind it
+        // belongs where the pointer was.
+        let position = (x, y, width, height);
+        let last = self.entries.iter().rposition(is_mouse_entry);
+        if let Some(Entry::AbsoluteMouse(waiting)) = last.and_then(|at| self.entries.get_mut(at)) {
+            *waiting = position;
+            return Ok(());
         }
+        self.offer(Entry::AbsoluteMouse(position))
     }
 
     /// Relative motion sent as an absolute position, from the last position sent.
@@ -279,7 +279,7 @@ impl InputQueue {
             && (prev_axes & !axes_mask) == 0
             && self.try_send_direct(&event, 0)
         {
-            self.controller_direct_state[slot] = Some((active_mask, buttons, axes_mask));
+            self.keep_controller_state(slot, active_mask, buttons, axes_mask);
             return Ok(());
         }
         let sunshine = self.sunshine;
@@ -295,16 +295,28 @@ impl InputQueue {
             }
             _ => false,
         };
+        // A stick or trigger back in the middle is the player's doing too, if it was out before.
+        let by_player =
+            buttons != 0 || axes_mask != 0 || self.controllers_in_use & (1 << slot) != 0;
         if let Some(id) = self.controller_batch[slot]
-            && let Some(Entry::Controller { state, .. }) = self
+            && let Some(at) = self
                 .entries
-                .iter_mut()
-                .rev()
-                .find(|e| matches!(e, Entry::Controller { id: queued, .. } if *queued == id))
+                .iter()
+                .rposition(|e| matches!(e, Entry::Controller { id: queued, .. } if *queued == id))
+            && let Some(Entry::Controller {
+                state,
+                by_player: counts,
+                ..
+            }) = self.entries.get_mut(at)
             && same_buttons(&state.event)
         {
             state.event = event;
-            self.controller_direct_state[slot] = Some((active_mask, buttons, axes_mask));
+            if by_player && !*counts {
+                // What the player did waits from now on, not since the controller arrived.
+                *counts = true;
+                self.entries.restart(at, Instant::now());
+            }
+            self.keep_controller_state(slot, active_mask, buttons, axes_mask);
             return Ok(());
         }
         let id = self.next_id;
@@ -312,10 +324,17 @@ impl InputQueue {
         self.offer(Entry::Controller {
             id,
             state: Pending::new(event),
+            by_player,
         })?;
         self.controller_batch[slot] = Some(id);
-        self.controller_direct_state[slot] = Some((active_mask, buttons, axes_mask));
+        self.keep_controller_state(slot, active_mask, buttons, axes_mask);
         Ok(())
+    }
+
+    fn keep_controller_state(&mut self, slot: usize, active_mask: u16, buttons: u32, axes: u8) {
+        self.controller_direct_state[slot] = Some((active_mask, buttons, axes));
+        let in_use = u16::from(buttons != 0 || axes != 0);
+        self.controllers_in_use = (self.controllers_in_use & !(1 << slot)) | (in_use << slot);
     }
 
     /// Tells a host with `ControllerIdentityVersion` which controller `number` is, by its USB
@@ -365,6 +384,7 @@ impl InputQueue {
         self.check()?;
         let number = number % MAX_CONTROLLERS;
         self.controller_direct_state[usize::from(number)] = None;
+        self.controllers_in_use &= !(1 << number);
         if capabilities & capability::DUAL_TOUCHPAD != 0 {
             capabilities |= capability::TOUCHPAD;
         }

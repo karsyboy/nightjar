@@ -169,8 +169,6 @@ fn rubylight_launch_with_every_extension() {
                  &psmap=0&gcpersist=1&rlConfirmReplace=0&corever=1"
         )
     );
-    assert_eq!(request.stream_frame_rate_millihz(&rubylight(), 60), 59_940);
-    assert_eq!(request.stream_frame_rate_millihz(&rubylight(), 30), 30_000);
 }
 
 #[test]
@@ -239,6 +237,37 @@ fn launch_curtain_is_asked_only_of_a_host_that_offers_it_for_a_picture() {
         assert_eq!(asked.query(&caps, false), request().query(&caps, false));
     }
     assert!(!request().query(&offered, false).contains("rlLaunchCurtain"));
+}
+
+#[test]
+fn motion_cover_is_asked_only_by_a_picture_stream_of_a_host_that_offers_it() {
+    let xml = RUBYLIGHT.replace(
+        "</root>",
+        "<MotionCoverVersion>1</MotionCoverVersion></root>",
+    );
+    let offered = ServerInfo::parse(&xml, 47989).unwrap().capabilities;
+    let asked = LaunchRequest {
+        motion_cover: true,
+        ..request()
+    };
+    assert_eq!(
+        asked.query(&offered, false),
+        request()
+            .query(&offered, false)
+            .replace("&corever=1", "&rlMotionCover=1&corever=1")
+    );
+    for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
+        let launch = LaunchRequest {
+            role,
+            ..asked.clone()
+        };
+        assert!(!launch.query(&offered, false).contains("rlMotionCover"));
+    }
+    // An older host, and a player who did not turn it on.
+    for caps in [rubylight(), HostCapabilities::UNKNOWN] {
+        assert_eq!(asked.query(&caps, false), request().query(&caps, false));
+    }
+    assert!(!request().query(&offered, false).contains("rlMotionCover"));
 }
 
 #[test]

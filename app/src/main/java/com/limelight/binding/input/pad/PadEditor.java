@@ -249,6 +249,9 @@ final class PadEditor extends FrameLayout {
     void applyNamedPreset(String presetId) {
         PadLayout loaded = PadNamedPresets.readLayout(controller.store(), presetId, controller.isLandscape());
         if (loaded == null) return;
+        if (!controller.store().contains(PadNamedPresets.layoutKey(presetId, controller.isLandscape()))) {
+            PadGyroConfig.select(loaded, null, null);
+        }
         checkpoint(null);
         draft.copyFrom(loaded);
         painter.setGlyph(draft.glyph());
@@ -448,7 +451,8 @@ final class PadEditor extends FrameLayout {
 
     /** Whether closing with Cancel would discard either layout edits or a staged game-preset binding change. */
     boolean hasUnsavedChanges() {
-        return canUndo() || !java.util.Objects.equals(initialGamePresetId, pendingGamePresetId());
+        // Undo forgets the oldest steps: with none left the layout can still differ from the saved one.
+        return canUndo() || !initialDraftSnapshot.equals(draft.serialize()) || !java.util.Objects.equals(initialGamePresetId, pendingGamePresetId());
     }
 
     private void applySnapshot(PadLayout snapshot) {
@@ -725,7 +729,8 @@ final class PadEditor extends FrameLayout {
         float width = surfaceWidth(), height = surfaceHeight();
         PadTouchZone zone = selectedZone();
         if (zone != null) {
-            checkpoint(zone.id);
+            // A step of its own, as for a control or a button: the opacity slider's run has the zone's ID.
+            checkpoint(null);
             float factor = step > 0 ? 1.10f : 0.90f;
             float cx = (zone.left + zone.right) / 2f;
             float cy = (zone.top + zone.bottom) / 2f;

@@ -9,7 +9,7 @@ use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use nightjar_core::hosts::pairing::{
-    PairSecret, execute_pair_checked, execute_unpair_verified, pins_another_pem,
+    PairSecret, execute_pair_checked, execute_pair_for_entry, execute_unpair_verified,
 };
 use nightjar_core::hosts::power::{
     PcPowerFailure, PcPowerHost, PowerHost, SleepFailure, UpdateHost, follow_update_cancellable,
@@ -24,6 +24,7 @@ use nightjar_core::http::{
 use nightjar_policy::hosts::{
     PC_POWER_REFUSAL_POLL_MS, PC_POWER_REFUSAL_READS, PairFailureKind, TokenStamp,
     UPDATE_MAX_WAIT_MS, UPDATE_POLL_MS, UPDATE_WAIT_MS, UnpairFailureKind, UpdateStepAction,
+    pc_pairing_reason,
 };
 use rubylight_protocol::pairing_uri::PairingUri;
 use serde_json::{Value, json};
@@ -41,6 +42,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostFlow
     _: JClass,
     http_handle: jlong,
     manager_handle: jlong,
+    selection: JString,
     pairing_type: jint,
     pin: JString,
     passphrase: JString,
@@ -54,7 +56,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostFlow
     let Some(client) = CLIENTS.get(http_handle) else {
         return new_jstring(&env, &fail(PairFailureKind::Network));
     };
-    let mut known_otherwise = Vec::new();
     let secret = match pairing_type {
         0 => PairSecret::Pin(jstr(&mut env, &pin).unwrap_or_default()),
         1 => PairSecret::OneTime {
@@ -68,29 +69,37 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostFlow
             let Some(uri) = PairingUri::parse(&uri_text) else {
                 return new_jstring(&env, &fail(PairFailureKind::Failed));
             };
-            if let Some(bridge) = HOST_MANAGERS.get(manager_handle) {
-                for snap in bridge.manager.snapshots() {
-                    if pins_another_pem(
-                        snap.entry.shared.server_certificate.as_deref(),
-                        &uri.cert_sha256,
-                    ) {
-                        known_otherwise.push(snap.entry.shared.unique_id);
-                    }
-                }
-            }
             PairSecret::Link(Box::new(uri))
         }
         _ => return new_jstring(&env, &fail(PairFailureKind::Failed)),
     };
-    let res = match execute_pair_checked(
-        &client,
-        &secret,
-        has_pinned_cert != 0,
-        in_game != 0,
-        &known_otherwise,
-    ) {
+    let paired = if manager_handle == 0 && !matches!(secret, PairSecret::Link(_)) {
+        execute_pair_checked(&client, &secret, has_pinned_cert != 0, in_game != 0, &[])
+    } else {
+        let Some(snapshot) = jstr(&mut env, &selection)
+            .and_then(|s| HOST_MANAGERS.get(manager_handle)?.pairing_target(&s))
+        else {
+            return new_jstring(&env, &fail(PairFailureKind::ServerUnverified));
+        };
+        execute_pair_for_entry(&client, &secret, &snapshot.entry, in_game != 0)
+    };
+    let res = match paired {
         Ok(cert_der) => json!({"ok": true, "cert_b64": base64_encode(&cert_der)}).to_string(),
-        Err(kind) => fail(kind),
+        Err(kind) => {
+            let reason = client
+                .take_pairing_refusal()
+                .and_then(|words| pc_pairing_reason(kind, &words));
+            match reason {
+                Some(reason) => json!({
+                    "ok": false,
+                    "kind": pair_failure_code(kind),
+                    "reason": reason.text,
+                    "reason_complete": reason.complete,
+                })
+                .to_string(),
+                None => fail(kind),
+            }
+        }
     };
     new_jstring(&env, &res)
 }

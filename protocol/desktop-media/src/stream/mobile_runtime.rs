@@ -171,6 +171,16 @@ pub fn cap_mobile_bitrate(
     }
 }
 
+/// The device's motion as a controller held in front of its picture reports it, whichever way
+/// round the device is: turning rates in degrees per second and the acceleration in m/s².
+fn as_controller_motion(motion: crate::ios_bridge::DeviceMotion) -> ([f32; 3], [f32; 3]) {
+    use nightjar_policy::controller::haptics_sensor::apply_device_rotation;
+    (
+        apply_device_rotation(motion.gyro, motion.rotation).map(f32::to_degrees),
+        apply_device_rotation(motion.accel, motion.rotation),
+    )
+}
+
 /// Per-stream mobile touch, virtual gamepad, and audio-to-haptics state.
 pub struct MobileRuntime {
     pub touch_sm: TouchStateMachine,
@@ -179,7 +189,11 @@ pub struct MobileRuntime {
     pub pad_layout_portrait: PadLayout,
     pub last_pad_state: VirtualGamepadState,
     pub last_pad_sent: bool,
+    /// The PC knows the on-screen controller as player one's with a gyro.
+    onscreen_motion_announced: bool,
     pub osc_was_active: bool,
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) keyboard_pan: Option<super::text_field::KeyboardPan>,
     pub zoom_scale: f32,
     pub pan_x: f32,
     pub pan_y: f32,
@@ -232,7 +246,10 @@ impl MobileRuntime {
             pad_layout_portrait: PadLayout::default_portrait(),
             last_pad_state: VirtualGamepadState::default(),
             last_pad_sent: false,
+            onscreen_motion_announced: false,
             osc_was_active: false,
+            #[cfg(any(target_os = "ios", test))]
+            keyboard_pan: None,
             zoom_scale: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -361,7 +378,7 @@ impl MobileRuntime {
                     cfg!(any(target_os = "ios", target_os = "tvos")) && settings.safe_area_fit,
                     settings.video_scaling,
                 ));
-        adjust_video_rect(
+        let dst = adjust_video_rect(
             base,
             area,
             safe,
@@ -372,17 +389,33 @@ impl MobileRuntime {
             self.zoom_scale,
             self.pan_x,
             self.pan_y,
-        )
+        );
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(pan) = self.keyboard_pan {
+            let mut dst = dst;
+            pan.apply(&mut dst, area.1, density, safe.top, settings.flip_screen);
+            return dst;
+        }
+        dst
+    }
+
+    /// Keeps where a frame placed its picture, for touches and the pen. A frame drawn without one
+    /// is laid out over the whole window and keeps nothing: the frames before the first picture
+    /// are the last the renderer draws when video planes show the stream, and every touch would
+    /// land beside a letterboxed picture. Without a kept place, touches work it out themselves.
+    pub(super) fn keep_video_rect(
+        &mut self,
+        picture: (i32, i32),
+        rect: SDL_FRect,
+        area: (i32, i32),
+    ) {
+        self.last_video_rect = (picture.0 > 0 && picture.1 > 0).then_some((rect, area));
     }
 
     /// SDL rotates the picture about its own centre. On a half-open phone the window
     /// centre is on the fold, so mirroring about it would send touches into the gamepad.
     pub(super) fn flipped_touch(&self, vp: VideoViewport, x: f32, y: f32) -> (f32, f32) {
-        if self.controls_pane.is_some() {
-            (2.0 * vp.x + vp.w - x, 2.0 * vp.y + vp.h - y)
-        } else {
-            (1.0 - x, 1.0 - y)
-        }
+        (2.0 * vp.x + vp.w - x, 2.0 * vp.y + vp.h - y)
     }
 
     /// Builds a normalized [`VideoViewport`] from the cached adjusted video rectangle, falling back
@@ -421,6 +454,28 @@ impl MobileRuntime {
             three_finger_tap: settings.three_finger_tap,
             four_finger_tap: settings.four_finger_tap,
             host_supports_multi_touch,
+        }
+    }
+
+    /// Direct mode in the shared gesture engine inverts zoom assuming a plain
+    /// viewport. Here the displayed viewport already includes zoom and pan.
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) fn map_direct_touch(
+        &self,
+        config: &TouchConfig,
+        vp: VideoViewport,
+        point: (f32, f32),
+        actions: &mut [TouchAction],
+    ) {
+        if self.touch_sm.zoom_state().0 > 1.01
+            && TouchStateMachine::effective_mode(config)
+                == nightjar_policy::touch_modes::TouchMode::Direct
+        {
+            for action in actions {
+                if let TouchAction::AbsoluteMouse { nx, ny } = action {
+                    (*nx, *ny) = vp.to_video_norm(point.0, point.1);
+                }
+            }
         }
     }
 
@@ -563,6 +618,27 @@ impl MobileRuntime {
             });
         }
         merged
+    }
+
+    /// Tells the PC once that the on-screen controller has a gyro, while it is `shown` with the
+    /// device's own. A controller that is player one announces itself and takes this one's place
+    /// on the PC, so the on-screen one is new again after it left.
+    pub fn announce_onscreen_motion(
+        &mut self,
+        shown: bool,
+        pads: &crate::gamepad::Gamepads,
+        q: &mut InputQueue,
+    ) {
+        if pads.has_player_one() {
+            self.onscreen_motion_announced = false;
+        } else if shown && !self.onscreen_motion_announced {
+            self.onscreen_motion_announced = true;
+            pads.announce_onscreen_motion(q);
+            // An announced controller starts at rest on the PC; held controls go again.
+            self.last_pad_state = VirtualGamepadState::default();
+            self.last_pad_sent = false;
+            self.flush_virtual_pad(pads.active_mask(), None, q);
+        }
     }
 
     /// Sends updated virtual on-screen gamepad state to slot 0 if changed, merging with
@@ -753,14 +829,9 @@ impl MobileRuntime {
             && now_ms.saturating_sub(self.last_motion_ms) >= 10
         {
             self.last_motion_ms = now_ms;
-            if let Some((gyro, accel)) = crate::ios_bridge::read_device_motion() {
-                let _ = q.send_controller_motion(
-                    0,
-                    motion_type::GYRO,
-                    gyro[0].to_degrees(),
-                    gyro[1].to_degrees(),
-                    gyro[2].to_degrees(),
-                );
+            if let Some(motion) = crate::ios_bridge::read_device_motion() {
+                let (gyro, accel) = as_controller_motion(motion);
+                let _ = q.send_controller_motion(0, motion_type::GYRO, gyro[0], gyro[1], gyro[2]);
                 let _ =
                     q.send_controller_motion(0, motion_type::ACCEL, accel[0], accel[1], accel[2]);
             }
@@ -804,7 +875,31 @@ mod tests {
         assert!((x - before.x - before.w).abs() < 0.0001);
         assert!((y - before.y - before.h).abs() < 0.0001);
         mobile.controls_pane = None;
-        assert_eq!(mobile.flipped_touch(before, 0.25, 0.5), (0.75, 0.5));
+        assert_eq!(
+            mobile.flipped_touch(VideoViewport::default(), 0.25, 0.5),
+            (0.75, 0.5)
+        );
+    }
+
+    /// On video planes the renderer draws only the frames before the first picture. Their place,
+    /// the whole window, was once kept for the stream, and touches missed a letterboxed picture.
+    #[test]
+    fn a_frame_without_a_picture_keeps_no_place_for_touches() {
+        let mut mobile = MobileRuntime::new();
+        let area = (1280, 800);
+        let settings = Settings::default();
+        let empty = mobile.video_rect((0, 0), area, 1.0, SafeInsets::default(), &settings);
+        assert_eq!((empty.w, empty.h), (1280.0, 800.0));
+        mobile.keep_video_rect((0, 0), empty, area);
+        // A touch then works out the letterboxed picture's place itself.
+        let rect = mobile.video_rect((1920, 1080), area, 1.0, SafeInsets::default(), &settings);
+        let shown = mobile.video_viewport(Some((rect, area)), (1280.0, 800.0));
+        assert_eq!((shown.y, shown.h), (0.05, 0.9));
+        // A drawn picture's place is kept, and goes with the picture.
+        mobile.keep_video_rect((1920, 1080), rect, area);
+        assert_eq!(shown, mobile.video_viewport(None, (1280.0, 800.0)));
+        mobile.keep_video_rect((0, 0), empty, area);
+        assert!(mobile.last_video_rect.is_none());
     }
 
     #[test]
@@ -900,6 +995,88 @@ mod tests {
             (released.left_stick_x, released.left_stick_y),
             (12_000, -8_000)
         );
+    }
+
+    /// nightjar#235: the PC plugged an Xbox controller for the on-screen one and dropped the
+    /// phone's motion, as nothing had told it of a gyro.
+    #[test]
+    fn the_onscreen_controller_arrives_once_with_the_phones_gyro() {
+        use nightjar_core::input::packets::{capability, magic};
+        let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+        let caps = nightjar_core::control::HostCapabilities {
+            app_version: [7, 1, 431, -1],
+            feature_flags: 0x03,
+            ..Default::default()
+        };
+        let mut q = InputQueue::new(&caps);
+        // The type and capabilities of each arrival waiting in the queue.
+        let arrivals = |q: &mut InputQueue| {
+            let mut out = Vec::new();
+            q.poll(std::time::Instant::now(), false, &mut out);
+            out.iter()
+                .map(|p| &p.data)
+                .filter(|d| {
+                    u32::from_le_bytes([d[4], d[5], d[6], d[7]]) == magic::CONTROLLER_ARRIVAL
+                })
+                .map(|d| (d[8], d[9], u16::from_le_bytes([d[10], d[11]])))
+                .collect::<Vec<_>>()
+        };
+        let motion = capability::ACCEL | capability::GYRO;
+        let playstation = (0, crate::gamepad_types::CTYPE_PS, motion);
+
+        let mut mobile = MobileRuntime::new();
+        let mut pads = crate::gamepad::Gamepads::default();
+        mobile.announce_onscreen_motion(false, &pads, &mut q);
+        assert!(arrivals(&mut q).is_empty(), "hidden, or without the gyro");
+        mobile.announce_onscreen_motion(true, &pads, &mut q);
+        mobile.announce_onscreen_motion(true, &pads, &mut q);
+        assert_eq!(arrivals(&mut q), [playstation]);
+
+        // One player keeps player one in the mask with no controller connected.
+        pads.configure(&Settings {
+            multi_controller: false,
+            ..Default::default()
+        });
+        let mut mobile = MobileRuntime::new();
+        mobile.announce_onscreen_motion(true, &pads, &mut q);
+        assert_eq!(arrivals(&mut q), [playstation]);
+
+        // Pinned to Xbox there is no motion to announce.
+        pads.configure(&Settings {
+            emulated_controller: "vhf_xbox_one".into(),
+            ..Default::default()
+        });
+        let mut mobile = MobileRuntime::new();
+        mobile.announce_onscreen_motion(true, &pads, &mut q);
+        assert!(arrivals(&mut q).is_empty());
+    }
+
+    /// nightjar#235: the phone's axes went to the PC as they were, so sideways a turn to the side
+    /// tipped the view, and gravity pointed the wrong way.
+    #[test]
+    fn the_phones_motion_follows_the_way_it_is_held() {
+        let motion = |gyro, accel, rotation| crate::ios_bridge::DeviceMotion {
+            gyro,
+            accel,
+            rotation,
+        };
+        let turn = std::f32::consts::PI;
+        // Flat on a table: a controller there is held up along its Y axis, turned or not.
+        for rotation in 0..4 {
+            let flat = as_controller_motion(motion([0.0; 3], [0.0, 0.0, 9.8], rotation));
+            assert_eq!(flat.1, [0.0, 9.8, 0.0], "{rotation}");
+            // Turning it on the table turns the controller around the same axis.
+            let spin = as_controller_motion(motion([0.0, 0.0, turn], [0.0; 3], rotation));
+            assert_eq!(spin.0, [0.0, 180.0, 0.0], "{rotation}");
+        }
+        // Upright in front of the eyes, the top to the left: the screen's right is the phone's
+        // bottom. Tilting the picture back is a turn around that axis, a controller's X.
+        let tilt = as_controller_motion(motion([0.0, -turn, 0.0], [9.8, 0.0, 0.0], 1));
+        assert_eq!(tilt.0, [180.0, 0.0, 0.0]);
+        assert_eq!(tilt.1, [0.0, 0.0, -9.8], "up is away from the player");
+        // The top to the right, both the other way around.
+        let tilt = as_controller_motion(motion([0.0, turn, 0.0], [-9.8, 0.0, 0.0], 3));
+        assert_eq!(tilt, ([180.0, 0.0, 0.0], [0.0, 0.0, -9.8]));
     }
 
     #[test]

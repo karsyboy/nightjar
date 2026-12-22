@@ -11,6 +11,7 @@ use nightjar_core::session::{
     HostInfo, Interrupt, Location, Session, SessionConfig, VideoSetup,
 };
 use nightjar_core::video::FrameType;
+use rubylight_protocol::wifi_keepawake::DATAGRAM;
 
 use crate::host::{start_host, Media};
 use crate::media::{audio_stream, h264_idr, h264_p, Packetizer, KEY, PACKET_SIZE};
@@ -290,6 +291,105 @@ fn a_lost_recovery_is_retried_even_if_video_goes_silent() {
     session.stop();
 }
 
+/// The same with Wi-Fi keep-awakes, which never leave the socket silent.
+#[test]
+fn a_lost_recovery_is_retried_within_600_ms_while_only_wifi_keepawakes_arrive() {
+    let host = start_host(None);
+    let record = Arc::new(Mutex::new(Record::default()));
+    let mut config = roaming_config();
+    config.stream.wifi_keepawake = true;
+    let session = start_session(&host, config, &record);
+    let client = host.peer(Media::Video);
+    let mut packetizer = Packetizer {
+        seq: 100,
+        spi: 0,
+        frame: 1,
+    };
+    let requests = || crate::recorder::count(&host.control_messages, ptype::REQUEST_IDR_FRAME);
+    let send = |packets: Vec<Vec<u8>>| {
+        for packet in packets {
+            host.video.send_to(&packet, client).unwrap();
+        }
+    };
+    let keepawake = || host.video.send_to(&DATAGRAM, client).unwrap();
+    send(packetizer.frame(&h264_idr(), 2));
+    until("initial IDR", || {
+        requests() >= 1 && record.lock().unwrap().frames.len() == 1
+    });
+    let startup = requests();
+    let _ = packetizer.frame(&h264_p(), 1);
+    send(packetizer.frame(&h264_p(), 1));
+    until("initial recovery request", || requests() > startup);
+    // Every answer is lost, so each request is followed by another. A busy machine may hold
+    // one of them up, not three in a row.
+    let in_time = (0..3).any(|_| {
+        let (asked, since) = (requests(), Instant::now());
+        until("another request between keep-awakes", || {
+            keepawake();
+            requests() > asked
+        });
+        since.elapsed() <= Duration::from_millis(600)
+    });
+    assert!(in_time, "each request came more than 600 ms after the last");
+    send(packetizer.frame(&h264_idr(), 2));
+    until("recovered playback", || {
+        record.lock().unwrap().frames.len() >= 2
+    });
+    assert_eq!(
+        record.lock().unwrap().frames,
+        [(1, FrameType::Idr), (4, FrameType::Idr)]
+    );
+    session.stop();
+}
+
+/// Frames at 60 a second, then a still picture's few, with keep-awakes in every gap.
+#[test]
+fn wifi_keepawakes_between_frames_ask_for_nothing_and_cost_no_frame() {
+    let host = start_host(None);
+    let record = Arc::new(Mutex::new(Record::default()));
+    let mut config = roaming_config();
+    config.stream.wifi_keepawake = true;
+    let session = start_session(&host, config, &record);
+    let client = host.peer(Media::Video);
+    let mut packetizer = Packetizer {
+        seq: 100,
+        spi: 0,
+        frame: 1,
+    };
+    let requests = || crate::recorder::count(&host.control_messages, ptype::REQUEST_IDR_FRAME);
+    let mut startup = 0;
+    for (number, gap_ms) in (1..=34u32).map(|n| (n, if n <= 30 { 16 } else { 300 })) {
+        let (payload, kind) = match number {
+            1 => (h264_idr(), 2),
+            _ => (h264_p(), 1),
+        };
+        for packet in packetizer.frame(&payload, kind) {
+            host.video.send_to(&packet, client).unwrap();
+        }
+        until("the frame", || {
+            record.lock().unwrap().frames.len() == number as usize && requests() >= 1
+        });
+        if number == 1 {
+            startup = requests();
+        }
+        let sent = Instant::now();
+        while sent.elapsed() < Duration::from_millis(gap_ms) {
+            host.video.send_to(&DATAGRAM, client).unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert_eq!(
+        requests(),
+        startup,
+        "no frame was lost, so none is asked for"
+    );
+    let record = record.lock().unwrap();
+    assert!(record.frames.iter().map(|f| f.0).eq(1..=34));
+    assert_eq!(record.terminated, None);
+    drop(record);
+    session.stop();
+}
+
 #[test]
 fn packed_chroma_recovers_packet_loss_and_key_frames_with_logical_decoder_geometry() {
     run_session(false, Some(VIDEO_FORMAT_AV1_MAIN8));
@@ -433,6 +533,73 @@ fn stop_disconnects_control_before_stalled_decoder_cleanup() {
     });
     drop(release_guard);
     stopper.join().unwrap();
+}
+
+/// The control thread waits up to two seconds for a silent host's goodbye; the decoder is released
+/// meanwhile, or leaving after a lost connection takes both times together.
+#[test]
+fn the_decoder_does_not_wait_for_the_goodbye_of_a_silent_host() {
+    use nightjar_core::session::{DecodeStatus, VideoDecoder};
+    use nightjar_core::video::Frame;
+
+    struct Timed(std::sync::mpsc::Sender<Instant>);
+    impl VideoDecoder for Timed {
+        fn setup(&mut self, _setup: &VideoSetup) -> Result<(), i32> {
+            Ok(())
+        }
+        fn submit(&mut self, _frame: &Frame) -> DecodeStatus {
+            DecodeStatus::Ok
+        }
+        fn cleanup(&mut self) {
+            let _ = self.0.send(Instant::now());
+        }
+    }
+
+    let host = start_host(None);
+    let record = Arc::new(Mutex::new(Record::default()));
+    let (cleaned, cleanup) = std::sync::mpsc::channel();
+    let session = Session::start(
+        &HostInfo {
+            address: "127.0.0.1".into(),
+            app_version: "7.1.431.-1".into(),
+            rtsp_session_url: Some(format!("rtsp://127.0.0.1:{}", host.rtsp_port)),
+            server_codec_mode_support: SCM_H264,
+        },
+        SessionConfig {
+            stream: StreamConfig {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                packet_size: PACKET_SIZE as i32,
+                remote_input_aes_key: KEY,
+                supported_video_formats: VIDEO_FORMAT_H264,
+                ..Default::default()
+            },
+            location: Location::Local,
+            ..Default::default()
+        },
+        Box::new(Timed(cleaned)),
+        Box::new(Recorder {
+            record: record.clone(),
+            need_idr_at: None,
+        }),
+        Arc::new(Recorder {
+            record: record.clone(),
+            need_idr_at: None,
+        }),
+        &Interrupt::default(),
+    )
+    .unwrap();
+
+    host.silent.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(50));
+    session.stop();
+    let stopped = Instant::now();
+    let cleaned_at = cleanup.try_recv().expect("the decoder is released");
+    assert!(
+        stopped.duration_since(cleaned_at) > Duration::from_millis(800),
+        "the goodbye was waited for before the decoder"
+    );
 }
 
 /// Vibepollo and Apollo hosts run their video thread for an input-only session too and end it

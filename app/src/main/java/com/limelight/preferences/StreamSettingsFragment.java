@@ -310,8 +310,10 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 idle.add(key);
             }
         }
-        setShown(PreferenceConfiguration.AUDIO_PASSTHROUGH_PREF_STRING,
-                SettingRules.audioPassthroughApplies(Build.VERSION.SDK_INT));
+        boolean passthrough = SettingRules.audioPassthroughApplies(Build.VERSION.SDK_INT);
+        setShown(PreferenceConfiguration.AUDIO_PASSTHROUGH_PREF_STRING, passthrough);
+        setShown(PreferenceConfiguration.AUDIO_PASSTHROUGH_FORMAT_PREF_STRING, passthrough
+                && prefs.getBoolean(PreferenceConfiguration.AUDIO_PASSTHROUGH_PREF_STRING, false));
         StreamSettingsRowBindings.updateEmulatedControllerEntries(this, activity.anyGamepadOverridePc);
         placeRows(attachGroups);
     }
@@ -383,7 +385,8 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 if (SettingsPreviews.HDR.equals(key)) {
                     pref.setLayoutResource(essentials ? R.layout.settings_preference : R.layout.settings_preference_preview);
                 }
-                place(key, (!compact || SettingsEssentials.KEYS.contains(key)) && !hidden.contains(key) && !idle.contains(key) && !folded.contains(key));
+                boolean included = compact ? SettingsEssentials.KEYS.contains(key) : !folded.contains(key);
+                place(key, included && !hidden.contains(key) && !idle.contains(key));
             }
         }
         if (attachGroups) {
@@ -727,6 +730,11 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         // Before the lists read their values, so an older Close game choice shows as Quit game.
         com.limelight.ui.StreamMenu.upgradeButtonChoices(settings);
         addPreferencesFromResource(R.xml.preferences);
+        ListPreference passthroughFormat = (ListPreference) findPreference(
+                PreferenceConfiguration.AUDIO_PASSTHROUGH_FORMAT_PREF_STRING);
+        if (passthroughFormat.findIndexOfValue(passthroughFormat.getValue()) < 0) {
+            passthroughFormat.setValue("auto");
+        }
         Preference resPref = findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING);
         if (resPref instanceof ListPreference) {
             baseResolutionEntries = ((ListPreference) resPref).getEntries();

@@ -123,8 +123,7 @@ pub fn stats_at(
 /// (`split_screen`), told apart by `side` so both sides' capsules show at once.
 pub fn stats_in(
     ctx: &Context,
-    area: Rect,
-    side: usize,
+    (area, side): (Rect, usize),
     anchor: Align2,
     offset: Vec2,
     stats: Stats<'_>,

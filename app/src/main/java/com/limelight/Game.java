@@ -376,6 +376,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     // Clipboard sync (0x5508) while this stream's PC runs it.
     com.limelight.utils.ClipboardSync clipboardSync;
     final Runnable showStreamMenuHint = overlays::showStreamMenuHint;
+    // Says that a call paused the sound and the microphone, with the button that turns them on again.
+    final GameCallNotice callNotice = new GameCallNotice(this);
 
     MediaCodecDecoderRenderer decoderRenderer;
     volatile com.limelight.binding.audio.AndroidAudioRenderer audioRenderer;
@@ -426,6 +428,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     public static final String EXTRA_JOIN_RUNNING = "rubylight.joinRunning";
     public static final String EXTRA_UNIQUEID = "UniqueId";
     public static final String EXTRA_PC_UUID = "UUID";
+    public static final String EXTRA_SERVER_ID = "ServerId";
     public static final String EXTRA_PC_NAME = "PcName";
     /** The running game this start replaces, named in the host's confirmation prompt. */
     public static final String EXTRA_REPLACED_APP_NAME = "ReplacedAppName";
@@ -436,6 +439,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     static final String EXTRA_RECOVERY_MEDIA_FAILURE = "RecoveryMediaFailure";
     // Packed full chroma failed in this session and the reconnect runs without it (not the setting).
     static final String EXTRA_PACKED_OFF = "PackedChromaOff";
+    // Recovery carries the shown flag in the launch intent. Each connection reports its own status.
+    private static final String EXTRA_PASSTHROUGH_NOTICE = "rubylight.passthroughNotice";
     static final String EXTRA_MICROPHONE_MUTED = "rubylight.microphoneMuted";
     // The mouse mode the player locked with the mouse mode hotkeys (AutomaticMouse.locked), which lasts for the stream
     // and its automatic reconnects.
@@ -650,7 +655,10 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     boolean onscreenControlsShown() { return onscreenControls.onscreenControlsShown(); }
-    void setPhysicalControllerConnected(boolean connected) { onscreenControls.setPhysicalControllerConnected(connected); }
+    void setPhysicalControllerConnected(boolean connected) {
+        onscreenControls.setPhysicalControllerConnected(connected);
+        streamConnection.controllerPresenceChanged(connected);
+    }
     void setControllerModels(java.util.List<String[]> models) { onscreenControls.setControllerModels(models); }
     void onGameButtonsEditing() { onscreenControls.onGameButtonsEditing(); }
     void hideOnscreenControllers() { onscreenControls.hideOnscreenControllers(); }
@@ -669,6 +677,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        com.limelight.binding.input.InputArrival.note(conn, event);
         if (event.getKeyCode() == KeyEvent.KEYCODE_UNKNOWN
                 && (event.getFlags() & KeyEvent.FLAG_FALLBACK) == 0
                 && (com.limelight.binding.input.JoyConMapping.isLeftDpadScanCode(event.getScanCode())
@@ -735,6 +744,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
     @Override public boolean handleTextInput(CharSequence text) { return keyboardInput.handleTextInput(text); }
     @Override public void toggleKeyboard() { keyboardInput.toggleKeyboard(); }
+    @Override public void onControllerMouseMove() { touchInput.noteOtherPointer(); }
     @Override public boolean onGenericMotionEvent(MotionEvent event) { return touchInput.handleMotionEvent(null, event) || super.onGenericMotionEvent(event); }
     @Override public boolean onGenericMotion(View view, MotionEvent event) { return touchInput.handleMotionEvent(view, event); }
     @SuppressLint("ClickableViewAccessibility")
@@ -773,7 +783,20 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override public void connectionStarted() { streamConnection.connectionStarted(); }
     @Override public void automaticStartStopped() { streamConnection.automaticStartStopped(); }
     @Override public void displayMessage(final String message) { streamConnection.displayMessage(message); }
+    @Override public void audioPassthroughFallback(String message) {
+        runOnUiThread(() -> {
+            if (!connected || isFinishing() || isDestroyed()) return;
+            if (messages.status("passthrough", message) && performanceOverlayView != null) {
+                overlays.updatePerformanceOverlay();
+            }
+            if (prefConfig.disableWarnings || messages.showing()
+                    || getIntent().getBooleanExtra(EXTRA_PASSTHROUGH_NOTICE, false)) return;
+            messages.alert(message, android.widget.Toast.LENGTH_LONG);
+            getIntent().putExtra(EXTRA_PASSTHROUGH_NOTICE, true);
+        });
+    }
     @Override public void streamMoved(String device) { streamConnection.streamMoved(device); }
+    @Override public void joinWaiting() { streamConnection.showStage(R.string.guest_waiting); }
     @Override public void launchConfirmationRequired(LaunchConfirmation confirmation) { streamConnection.launchConfirmationRequired(confirmation); }
     @Override public void launchConfirmationFinished() { streamConnection.launchConfirmationFinished(); }
     @Override public void launchActionCompleted(String message) { streamConnection.launchActionCompleted(message); }
@@ -784,7 +807,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         if (rumbleLogFilter.shouldLogMotor(controllerNumber, lowFreqMotor, highFreqMotor)) {
             LimeLog.info(String.format((Locale)null, "Rumble on gamepad %d: %04x %04x", controllerNumber, lowFreqMotor, highFreqMotor));
         }
-        controllerHandler.handleRumble(controllerNumber, lowFreqMotor, highFreqMotor);
+        controllerHandler.hostRumble(controllerNumber, lowFreqMotor, highFreqMotor);
     }
 
     @Override
@@ -792,7 +815,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         if (rumbleLogFilter.shouldLogTriggers(controllerNumber, leftTrigger, rightTrigger)) {
             LimeLog.info(String.format((Locale)null, "Rumble on gamepad triggers %d: %04x %04x", controllerNumber, leftTrigger, rightTrigger));
         }
-        controllerHandler.handleRumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
+        controllerHandler.hostRumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
     }
 
     @Override
@@ -809,7 +832,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     @Override public void setMotionEventState(short controllerNumber, byte motionType, short reportRateHz) { controllerHandler.handleSetMotionEventState(controllerNumber, motionType, reportRateHz); }
-    @Override public void setControllerLED(short controllerNumber, byte r, byte g, byte b) { controllerHandler.handleSetControllerLED(controllerNumber, r, g, b); }
+    @Override public void setControllerLED(short controllerNumber, byte r, byte g, byte b) { controllerHandler.hostControllerLED(controllerNumber, r, g, b); }
 
     @Override
     public void linkNotice(int state, int ceilingKbps, int currentKbps) {
@@ -910,12 +933,12 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void setAdaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft,
                                     byte typeRight, byte[] left, byte[] right) {
-        controllerHandler.handleSetAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
+        controllerHandler.hostAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
     }
 
     @Override
     public void steamHaptic(short controllerNumber, byte[] report) {
-        controllerHandler.handleSteamHaptic(controllerNumber, report);
+        controllerHandler.hostSteamHaptic(controllerNumber, report);
     }
 
     @Override

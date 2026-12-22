@@ -1,7 +1,7 @@
 //! Unified host registry, polling lifecycle, address pinning, add/invite/remove flows,
 //! and change-detecting persistence shared across Android `ComputerManagerService` and Desktop.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,7 +9,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nightjar_policy::hosts::{EndpointSlot, HostReachState, PollTupleState, SERVERINFO_POLL_PERIOD_MS};
+use nightjar_policy::hosts::{
+    EndpointSlot, HostReachState, PollTupleState, SERVERINFO_POLL_PERIOD_MS,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::http::{ClientIdentity, ServerInfo};
@@ -46,6 +48,50 @@ pub struct HostSnapshot {
     pub needs_vpn_stun: bool,
     #[serde(skip)]
     pub server_info: Option<ServerInfo>,
+}
+
+impl HostSnapshot {
+    /// Where a request for this snapshot goes, even before the first poll.
+    pub fn request_endpoint(&self) -> EndpointSlot {
+        let mut endpoint = self
+            .active_endpoint
+            .clone()
+            .unwrap_or_else(|| EndpointSlot {
+                address: self.entry.shared.address.clone(),
+                port: self.entry.shared.http_port,
+            });
+        if endpoint.port == 0 {
+            endpoint.port = nightjar_policy::hosts::DEFAULT_HTTP_PORT;
+        }
+        endpoint
+    }
+
+    pub fn request_https_port(&self) -> u16 {
+        self.server_info
+            .as_ref()
+            .map_or(self.entry.shared.https_port, |i| i.https_port)
+    }
+
+    /// Where the PC answers right now and its HTTPS port. None while it is not reached.
+    pub(super) fn connected(&self) -> Option<(EndpointSlot, u16)> {
+        let active = self.active_endpoint.clone();
+        active
+            .filter(|_| self.state == HostReachState::Online)
+            .map(|ep| (ep, self.request_https_port()))
+    }
+
+    /// Whether a PIN exchange with this selection still belongs to `current`. A poll may have
+    /// moved the PC to another of its own addresses, or learned its HTTPS port, meanwhile.
+    pub fn same_pairing_target(&self, current: &Self) -> bool {
+        let used = self.request_endpoint();
+        let ports = (self.request_https_port(), current.request_https_port());
+        self.entry.shared.unique_id == current.entry.shared.unique_id
+            && self.entry.server_id() == current.entry.server_id()
+            && (used == current.request_endpoint() || current.entry.knows_route(&used))
+            && (ports.0 == ports.1 || ports.0 == 0 || ports.1 == 0)
+            && self.entry.shared.server_certificate == current.entry.shared.server_certificate
+            && self.entry.pinned_endpoint == current.entry.pinned_endpoint
+    }
 }
 
 /// Outcome of [`HostManager::add_computer_for_link`].
@@ -167,7 +213,10 @@ pub(super) struct Inner {
     pub(super) meta: HostMetaStore,
     pub(super) pool: Arc<HostClientPool>,
     pub(super) tuples: Mutex<HashMap<String, Arc<Mutex<ManagedTuple>>>>,
-    pub(super) removal_lock: Mutex<()>,
+    /// Fast path for the usual registry with no collisions. Once set, stays set.
+    pub(super) has_siblings: AtomicBool,
+    /// Serializes registry commits and records removals during discovery.
+    pub(super) removal_lock: Mutex<super::siblings::Removals>,
     pub(super) polling_active: AtomicBool,
     /// Background polls parked while a stream runs (webOS): threads stay alive, no
     /// serverinfo request is made, and resuming forces one immediate pass per host.
@@ -267,7 +316,8 @@ impl HostManager {
                 meta,
                 pool,
                 tuples: Mutex::new(HashMap::new()),
-                removal_lock: Mutex::new(()),
+                removal_lock: Mutex::default(),
+                has_siblings: AtomicBool::new(false),
                 polling_active: AtomicBool::new(false),
                 polling_paused: AtomicBool::new(false),
                 poll_cadence: Mutex::new(PollCadence::default()),
@@ -302,7 +352,11 @@ impl HostManager {
     }
 
     pub fn set_listener(&self, listener: Option<HostUpdateListener>) {
-        *self.inner.listener.lock().unwrap_or_else(|e| e.into_inner()) = listener;
+        *self
+            .inner
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
     }
 
     pub fn set_stun_resolver(&self, resolver: ExternalIpv4Resolver) {
@@ -384,7 +438,11 @@ impl HostManager {
 
     /// Joins stopped worker threads and blocks until every in-flight `poll_host` call completes.
     pub fn wait_for_polling_stopped(&self) {
-        let _wait = self.inner.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _wait = self
+            .inner
+            .wait_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         loop {
             let handles = {
                 let mut stopping = self
@@ -461,8 +519,45 @@ impl HostManager {
         }
     }
 
-    /// Loads saved entries from `hosts.json` into in-memory tuples.
+    /// Loads saved entries from `hosts.json` into in-memory tuples. What only the player sets
+    /// follows the file for a known PC too, cleared or switched off included: the next poll writes
+    /// the tuple back over the file.
     pub fn reload_from_store(&self) {
+        let _guard = self
+            .inner
+            .removal_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.reload_locked();
+    }
+
+    /// Runs `save`, another writer's change to `hosts.json`, then loads the file as
+    /// [`Self::reload_from_store`] does. A poll that ends meanwhile waits: it would write what it
+    /// knew before over the change. `save` must not call this manager.
+    pub fn save_and_reload(&self, save: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let _guard = self
+            .inner
+            .removal_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        save()?;
+        self.reload_locked();
+        Ok(())
+    }
+
+    /// Takes in what only the player sets on a known PC when `hosts.json` could not be written:
+    /// it holds for this run, and a poll that can write the file again keeps it there.
+    pub fn keep_unsaved(&self, uuid: &str, quit_on_leave: &BTreeSet<String>, wake_macs: &[String]) {
+        if let Some(tuple) = self.get_tuple(uuid) {
+            let mut tuple = tuple.lock().unwrap_or_else(|e| e.into_inner());
+            let known = &mut tuple.snapshot.entry.shared;
+            known.quit_on_leave = quit_on_leave.clone();
+            known.own_wake_macs = wake_macs.to_vec();
+        }
+    }
+
+    /// [`Self::reload_from_store`] for a caller that holds `removal_lock`.
+    fn reload_locked(&self) {
         let saved = self.inner.store.all();
         for mut entry in saved {
             if entry.shared.unique_id.is_empty() {
@@ -471,7 +566,20 @@ impl HostManager {
             if !entry.has_android_slots() {
                 entry.sync_slots_from_shared();
             }
+            let uuid = entry.shared.unique_id.clone();
+            let quit_on_leave = entry.shared.quit_on_leave.clone();
+            let own_wake_macs = entry.shared.own_wake_macs.clone();
+            // The desktop's and the TV's own settings of the PC and its games.
+            let extra = entry.extra.clone();
             self.upsert_tuple(entry);
+            // Not part of the merge above: discovery merges entries that have these empty.
+            if let Some(tuple) = self.get_tuple(&uuid) {
+                let mut tuple = tuple.lock().unwrap_or_else(|e| e.into_inner());
+                let known = &mut tuple.snapshot.entry;
+                known.shared.quit_on_leave = quit_on_leave;
+                known.shared.own_wake_macs = own_wake_macs;
+                known.extra = extra;
+            }
         }
     }
 
@@ -481,7 +589,11 @@ impl HostManager {
         if entry.has_android_slots() {
             entry.sync_shared_from_slots();
         }
-        let alias = self.inner.meta.get_alias(&uuid).or(entry.shared.alias.clone());
+        let alias = self
+            .inner
+            .meta
+            .get_alias(&uuid)
+            .or(entry.shared.alias.clone());
         let pinned = self
             .inner
             .meta
@@ -564,6 +676,9 @@ impl HostManager {
                 active_cancel: None,
                 removal_tombstone: false,
             }));
+            if snap.entry.server_id() != uuid {
+                self.inner.has_siblings.store(true, Ordering::Release);
+            }
             tuples.insert(uuid, Arc::clone(&arc));
             arc
         };
@@ -744,7 +859,9 @@ impl HostManager {
         }
         let now_ms = self.now_ms();
         t.poll_state.enforce_ttl(now_ms);
-        let signal = Arc::new(PollSignal::new(self.inner.polling_paused.load(Ordering::Acquire)));
+        let signal = Arc::new(PollSignal::new(
+            self.inner.polling_paused.load(Ordering::Acquire),
+        ));
         t.poll_signal = Arc::clone(&signal);
 
         let uuid = t.snapshot.entry.shared.unique_id.clone();

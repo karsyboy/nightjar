@@ -1418,6 +1418,18 @@ pub(crate) fn kms_planned(_settings: &config::Settings, _renderer: *mut SDL_Rend
     false
 }
 
+/// What in `settings` keeps a stream off video planes, by its row's name
+/// (`kms_scanout::renderer_work`).
+#[cfg(target_os = "linux")]
+pub(crate) fn kms_renderer_work(settings: &config::Settings) -> Option<&'static str> {
+    stream::kms_scanout::renderer_work(settings)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn kms_renderer_work(_settings: &config::Settings) -> Option<&'static str> {
+    None
+}
+
 /// Whether the display Nightjar draws straight to takes HDR10 (`kms_scanout::display_hdr`).
 #[cfg(target_os = "linux")]
 pub(crate) fn kms_display_hdr(window: *mut SDL_Window) -> bool {
@@ -1451,6 +1463,7 @@ pub(crate) fn ensure_overlay_fonts(
     theme::fonts_for_scripts(ctx, lang, scripts);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_overlay(
     gui: &mut Gui,
     window: *mut SDL_Window,
@@ -1646,7 +1659,7 @@ pub(crate) fn draw_overlay(
         && !s.overlay.compact.text.is_empty())
     .then(|| {
         (
-            stream::overlay::battery_percent(),
+            s.battery_percent(),
             crate::startup::local_clock_hh_mm().map(|(_, bytes)| bytes),
         )
     });
@@ -1868,7 +1881,7 @@ pub(crate) fn draw_overlay(
                 )
             });
             match half {
-                Some(area) => ui::stream_hud::stats_in(&ctx, area, 0, anchor, offset, stats, panel, text),
+                Some(area) => ui::stream_hud::stats_in(&ctx, (area, 0), anchor, offset, stats, panel, text),
                 None => ui::stream_hud::stats_at(&ctx, anchor, offset, stats, panel, text),
             };
         }
@@ -1893,7 +1906,7 @@ pub(crate) fn draw_overlay(
                     nightjar_policy::overlay::text_alpha(o.overlay_opacity),
                 );
                 let stats = hud_stats(o, o.overlay_mode, &title, &o.overlay.compact);
-                ui::stream_hud::stats_in(&ctx, area, 1, anchor, offset, stats, panel, text);
+                ui::stream_hud::stats_in(&ctx, (area, 1), anchor, offset, stats, panel, text);
             }
             if let Some((text, _)) = &o.toast {
                 ui::stream_hud::toast_in(&ctx, area, 1, text);

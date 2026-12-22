@@ -10,6 +10,8 @@
 //! checks, on Windows; a Unix socket in `XDG_RUNTIME_DIR` whose peer each side checks elsewhere. Every step has a
 //! time limit, so neither side can hang the other. What arrives is only ever a link for
 //! the window to ask about, and it is never written to the log.
+//!
+//! `control_channel` asks the open windows for their state over channels of the same kind.
 
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -122,6 +124,20 @@ fn socket_path(
     Some(path)
 }
 
+/// A channel beside the link's, open to this user alone in the same way: `nightjar-ctl-<slot>`.
+pub(crate) fn slot_address(slot: usize) -> Option<os::Address> {
+    os::address().map(|link| os::beside(link, slot))
+}
+
+/// Why there is no connection to a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Missed {
+    /// No window of this user listens there.
+    Nobody,
+    /// Something is there, and it let nobody in for as long as this waited.
+    Busy,
+}
+
 fn thread(run: impl FnOnce() + Send + 'static) -> Result<(), String> {
     std::thread::Builder::new()
         .name("link-channel".into())
@@ -132,13 +148,19 @@ fn thread(run: impl FnOnce() + Send + 'static) -> Result<(), String> {
 
 // Linux and macOS (unix): single-instance deep-link IPC over Unix domain sockets (iOS stub returns None).
 #[cfg(unix)]
-mod os {
+pub(crate) mod os {
     use super::*;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    pub type Address = PathBuf;
+
+    pub fn beside(link: PathBuf, slot: usize) -> PathBuf {
+        link.with_file_name(format!("nightjar-ctl-{slot}"))
+    }
 
     /// A sender that does not finish its one line in this time is dropped.
     const PATIENCE: Duration = Duration::from_secs(2);
@@ -314,21 +336,36 @@ mod os {
         peer == Some(me)
     }
 
-    fn send_with(path: &Path, link: &str, require_private_dir: bool) -> bool {
+    fn connect_with(path: &Path, require_private_dir: bool) -> Result<UnixStream, Missed> {
         if require_private_dir
             && !path
                 .parent()
                 .is_some_and(|parent| verify_private_dir(parent, current_euid()).is_ok())
         {
-            return false;
+            return Err(Missed::Nobody);
         }
-        let Ok(mut conn) = UnixStream::connect(path) else {
-            return false;
-        };
-        with_this_user(&conn)
-            && conn.set_read_timeout(Some(PATIENCE)).is_ok()
-            && conn.set_write_timeout(Some(PATIENCE)).is_ok()
-            && hand_over(&mut conn, link)
+        let conn = UnixStream::connect(path).map_err(|e| match e.kind() {
+            // No socket, or one left by a Nightjar that ended.
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Missed::Nobody,
+            _ => Missed::Busy,
+        })?;
+        if !with_this_user(&conn) {
+            return Err(Missed::Nobody);
+        }
+        conn.set_read_timeout(Some(PATIENCE))
+            .and_then(|()| conn.set_write_timeout(Some(PATIENCE)))
+            .map_err(|_| Missed::Busy)?;
+        Ok(conn)
+    }
+
+    /// A connection to this user's window at `path`. One that talks to somebody else still takes
+    /// it, and answers in turn.
+    pub fn connect(path: &Path) -> Result<UnixStream, Missed> {
+        connect_with(path, require_private_parent())
+    }
+
+    fn send_with(path: &Path, link: &str, require_private_dir: bool) -> bool {
+        connect_with(path, require_private_dir).is_ok_and(|mut conn| hand_over(&mut conn, link))
     }
 
     pub fn send_to(path: &Path, link: &str) -> bool {
@@ -369,6 +406,14 @@ mod os {
     }
 
     pub fn listen_at(path: &Path, inbox: Arc<Inbox>, wake: Waker) -> Result<(), String> {
+        serve_at(path, move |conn| serve(conn, &inbox, &wake))
+    }
+
+    /// Takes one connection of this user after the other and lets `answer` talk to it.
+    pub fn serve_at(
+        path: &Path,
+        mut answer: impl FnMut(&mut UnixStream) + Send + 'static,
+    ) -> Result<(), String> {
         let bound = bind_at(path, require_private_parent())?;
         thread(move || {
             loop {
@@ -378,11 +423,11 @@ mod os {
                             && conn.set_read_timeout(Some(PATIENCE)).is_ok()
                             && conn.set_write_timeout(Some(PATIENCE)).is_ok()
                         {
-                            serve(&mut conn, &inbox, &wake);
+                            answer(&mut conn);
                         }
                     }
                     Err(e) => {
-                        eprintln!("nightjar: pairing links cannot reach this window: {e}");
+                        eprintln!("nightjar: other starts cannot reach this window: {e}");
                         std::thread::sleep(Duration::from_secs(1));
                     }
                 }
@@ -504,9 +549,9 @@ mod os {
 }
 
 #[cfg(windows)]
-mod os {
+pub(crate) mod os {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
         GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
@@ -536,6 +581,9 @@ mod os {
 
     /// How long a busy pipe (the window is reading another start's link) is waited for.
     const BUSY_PATIENCE: Duration = Duration::from_millis(500);
+    /// How long `nightjar json` waits for its turn: a window may take two seconds for the one
+    /// before it, and a few can stand in line.
+    const TURN_PATIENCE: Duration = Duration::from_secs(4);
     /// How long one read or write may take: a suspended window cannot hang a new start, which
     /// then opens its own window, and a stuck start cannot hold the window's channel.
     const PATIENCE: Duration = Duration::from_secs(2);
@@ -615,6 +663,12 @@ mod os {
         }
     }
 
+    pub type Address = String;
+
+    pub fn beside(link: String, slot: usize) -> String {
+        format!("{link}-ctl-{slot}")
+    }
+
     /// Each user has their own name.
     pub fn address() -> Option<String> {
         Some(format!(
@@ -636,7 +690,7 @@ mod os {
     }
 
     /// One end of the pipe, opened for overlapped I/O so that every step can give up.
-    struct Conn {
+    pub struct Conn {
         pipe: Owned,
         done: Owned,
     }
@@ -730,11 +784,13 @@ mod os {
         }
     }
 
-    fn open(name: &[u16]) -> Option<Owned> {
+    /// Opens the pipe, waiting up to `patience` while it serves another start.
+    fn open(name: &[u16], patience: Duration) -> Result<Owned, Missed> {
         let flags = FILE_FLAGS_AND_ATTRIBUTES(
             FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0,
         );
-        for _ in 0..2 {
+        let began = Instant::now();
+        loop {
             // SAFETY: a NUL-terminated name; the handle goes to the caller. The flags keep the
             // pipe's creator from acting as this user.
             let opened = unsafe {
@@ -749,25 +805,37 @@ mod os {
                 )
             };
             match opened {
-                Ok(pipe) => return Some(Owned(pipe)),
-                // SAFETY: a NUL-terminated name.
+                Ok(pipe) => return Ok(Owned(pipe)),
                 Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
-                    let _ = unsafe {
-                        WaitNamedPipeW(PCWSTR(name.as_ptr()), BUSY_PATIENCE.as_millis() as u32)
-                    };
+                    let left = patience.saturating_sub(began.elapsed()).as_millis() as u32;
+                    // 0 would mean the pipe's own default wait.
+                    if left == 0 {
+                        return Err(Missed::Busy);
+                    }
+                    // Free again is not ours yet: another start can be faster.
+                    // SAFETY: a NUL-terminated name.
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), left) };
                 }
-                Err(_) => return None,
+                Err(_) => return Err(Missed::Nobody),
             }
         }
-        None
+    }
+
+    fn connect_within(name: &str, patience: Duration) -> Result<Conn, Missed> {
+        let pipe = open(&wide(name), patience)?;
+        if !User::current().is_some_and(|user| user.owns(pipe.0)) {
+            return Err(Missed::Nobody);
+        }
+        Conn::new(pipe).map_err(|_| Missed::Busy)
+    }
+
+    /// A connection to this user's window at `name`, once it is this start's turn.
+    pub fn connect(name: &str) -> Result<Conn, Missed> {
+        connect_within(name, TURN_PATIENCE)
     }
 
     pub fn send_to(name: &str, link: &str) -> bool {
-        let Some(pipe) = open(&wide(name)) else {
-            return false;
-        };
-        User::current().is_some_and(|user| user.owns(pipe.0))
-            && Conn::new(pipe).is_ok_and(|mut conn| hand_over(&mut conn, link))
+        connect_within(name, BUSY_PATIENCE).is_ok_and(|mut conn| hand_over(&mut conn, link))
     }
 
     /// The pipe, open to this user alone: under the default rules any local account can open it
@@ -821,16 +889,24 @@ mod os {
     }
 
     pub fn listen_at(name: &str, inbox: Arc<Inbox>, wake: Waker) -> Result<(), String> {
-        run(create(name)?, inbox, wake)
+        serve_at(name, move |conn| serve(conn, &inbox, &wake))
     }
 
-    fn run(pipe: Owned, inbox: Arc<Inbox>, wake: Waker) -> Result<(), String> {
+    /// Takes one connection of this user after the other and lets `answer` talk to it.
+    pub fn serve_at(
+        name: &str,
+        answer: impl FnMut(&mut Conn) + Send + 'static,
+    ) -> Result<(), String> {
+        run(create(name)?, answer)
+    }
+
+    fn run(pipe: Owned, mut answer: impl FnMut(&mut Conn) + Send + 'static) -> Result<(), String> {
         let mut conn = Conn::new(pipe).map_err(|e| e.to_string())?;
         thread(move || {
             loop {
                 match conn.accept() {
                     Ok(()) => {
-                        serve(&mut conn, &inbox, &wake);
+                        answer(&mut conn);
                         // A disconnect throws away what the sender has not read yet, the answer
                         // included, and it would open a second window: wait for it to close, within
                         // the time limit of a read.
@@ -840,7 +916,7 @@ mod os {
                     // and only that readies the pipe again.
                     Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA.0 as i32) => {}
                     Err(e) => {
-                        eprintln!("nightjar: pairing links cannot reach this window: {e}");
+                        eprintln!("nightjar: other starts cannot reach this window: {e}");
                         std::thread::sleep(Duration::from_secs(1));
                     }
                 }
@@ -853,9 +929,11 @@ mod os {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::time::Instant;
-        use windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
-        use windows::Win32::Security::DACL_SECURITY_INFORMATION;
+        use windows::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce,
+            GetSecurityDescriptorControl, SE_DACL_PROTECTED,
+        };
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
         fn address(tag: &str) -> String {
             format!(
@@ -864,47 +942,48 @@ mod os {
             )
         }
 
-        /// Who may do what with the pipe, as the system holds it.
-        fn rules_of(pipe: HANDLE) -> String {
-            let mut descriptor = PSECURITY_DESCRIPTOR::default();
-            let wanted = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-            let mut text = PWSTR::null();
-            // SAFETY: a valid pipe; the strings are freed once copied.
-            unsafe {
-                assert!(
-                    GetSecurityInfo(
-                        pipe,
-                        SE_KERNEL_OBJECT,
-                        wanted,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(&mut descriptor)
-                    )
-                    .is_ok()
-                );
-                ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                    descriptor,
-                    SDDL_REVISION_1,
-                    wanted,
-                    &mut text,
-                    None,
-                )
-                .unwrap();
-                let rules = text.to_string().unwrap();
-                let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-                rules
-            }
-        }
-
+        /// The accounts themselves are compared: as text the system shortens some of them, such as
+        /// the built-in Administrator (LA), whom GitHub's runners use.
         #[test]
         fn the_pipe_is_this_users_alone() {
             let name = address("rules");
             let pipe = create(&name).unwrap();
-            let sid = User::current().unwrap().text().unwrap();
-            assert_eq!(rules_of(pipe.0), format!("O:{sid}D:P(A;;FA;;;{sid})"));
+            let user = User::current().unwrap();
+            assert!(user.owns(pipe.0), "this user owns the pipe");
+
+            let mut rules: *mut ACL = std::ptr::null_mut();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: a valid pipe; the rules and the entry point into the descriptor, freed last.
+            unsafe {
+                GetSecurityInfo(
+                    pipe.0,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(&mut rules),
+                    None,
+                    Some(&mut descriptor),
+                )
+                .ok()
+                .unwrap();
+                let (mut control, mut revision) = (0, 0);
+                GetSecurityDescriptorControl(descriptor, &mut control, &mut revision).unwrap();
+                assert_ne!(control & SE_DACL_PROTECTED.0, 0, "nothing is inherited");
+                assert!(!rules.is_null(), "without rules everyone may open it");
+                assert_eq!((*rules).AceCount, 1, "one entry and no other");
+
+                let mut entry = std::ptr::null_mut();
+                GetAce(rules, 0, &mut entry).unwrap();
+                let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+                let header = (*entry).Header;
+                // Type 0 allows (ACCESS_ALLOWED_ACE_TYPE), and no flag limits the entry.
+                assert_eq!((header.AceType, header.AceFlags), (0, 0));
+                assert_eq!((*entry).Mask, FILE_ALL_ACCESS.0);
+                let allowed = PSID((&raw mut (*entry).SidStart).cast());
+                assert!(EqualSid(allowed, user.sid()).is_ok(), "it is this user's");
+                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            }
         }
 
         #[test]
@@ -921,15 +1000,26 @@ mod os {
         }
 
         #[test]
+        fn a_window_that_serves_somebody_else_is_not_a_window_that_is_not_there() {
+            let name = address("taken");
+            let missed = || connect_within(&name, Duration::from_millis(50)).err();
+            assert_eq!(missed(), Some(Missed::Nobody));
+            let _pipe = create(&name).unwrap();
+            let _other = open(&wide(&name), BUSY_PATIENCE).unwrap();
+            assert_eq!(missed(), Some(Missed::Busy));
+        }
+
+        #[test]
         fn a_start_that_came_and_went_between_two_links_does_not_end_the_channel() {
             let name = address("gone");
             let pipe = create(&name).unwrap();
             // The pipe waits, as it does right after a disconnect: open and closed before the
             // window asks for the next start, which then gets error 232 until a disconnect.
-            drop(open(&wide(&name)).unwrap());
+            drop(open(&wide(&name), BUSY_PATIENCE).unwrap());
             let inbox = Arc::new(Inbox::default());
             let wake: Waker = Arc::new(|| {});
-            run(pipe, inbox.clone(), wake).unwrap();
+            let links = inbox.clone();
+            run(pipe, move |conn| serve(conn, &links, &wake)).unwrap();
             let began = Instant::now();
             let mut sent = false;
             while !sent && began.elapsed() < PATIENCE {
@@ -945,7 +1035,7 @@ mod os {
             let inbox = Arc::new(Inbox::default());
             let wake: Waker = Arc::new(|| {});
             listen_at(&name, inbox.clone(), wake).unwrap();
-            let mut conn = Conn::new(open(&wide(&name)).unwrap()).unwrap();
+            let mut conn = Conn::new(open(&wide(&name), BUSY_PATIENCE).unwrap()).unwrap();
             conn.write_all(b"rubylight://pair?v=1\n").unwrap();
             while inbox.take().is_none() {
                 std::thread::yield_now();
@@ -963,7 +1053,7 @@ mod os {
             let inbox = Arc::new(Inbox::default());
             let wake: Waker = Arc::new(|| {});
             listen_at(&name, inbox.clone(), wake).unwrap();
-            let _mute = open(&wide(&name)).unwrap();
+            let _mute = open(&wide(&name), BUSY_PATIENCE).unwrap();
             let began = Instant::now();
             let mut sent = false;
             while !sent && began.elapsed() < PATIENCE * 3 {

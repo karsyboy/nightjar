@@ -6,11 +6,13 @@
 mod hold;
 mod poll;
 mod send;
+mod watch;
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use hold::Held;
+pub use watch::{InputKind, LATE_INPUT};
+use watch::{entry_kind, Entries, InputWatch, Miss};
 
 use super::packets::{touch_event, InputEvent, MAX_CONTROLLERS};
 use crate::control::negotiation::HostCapabilities;
@@ -134,9 +136,12 @@ enum Entry {
     Controller {
         id: u64,
         state: Pending,
+        /// The player moved or let go of something. Not the neutral state that follows an arrival.
+        by_player: bool,
     },
     RelativeMouse,
-    AbsoluteMouse,
+    /// The latest x, y, width and height since the mouse event queued before it.
+    AbsoluteMouse((i16, i16, i16, i16)),
     Motion {
         number: u8,
         kind: u8,
@@ -200,13 +205,12 @@ pub struct InputQueue {
     unbatched: bool,
     motion_interval_override: Option<Duration>,
     relative_floor: Duration,
-    entries: VecDeque<Entry>,
+    entries: Entries,
+    watch: InputWatch,
     next_id: u64,
     controller_batch: [Option<u64>; MAX_CONTROLLERS as usize],
     relative: (i32, i32),
     relative_dirty: bool,
-    absolute: (i16, i16, i16, i16),
-    absolute_dirty: bool,
     sensors: [[SensorState; MAX_MOTION_TYPES]; MAX_CONTROLLERS as usize],
     pen_buttons: u8,
     touchpad_buttons: u8,
@@ -219,7 +223,7 @@ pub struct InputQueue {
     position: (f32, f32),
     last_mouse: Option<Instant>,
     /// True once `poll_inner` armed a sub-interval wait timer for a coalesced mouse entry so
-    /// subsequent high-rate mouse reports merge into `self.relative`/`self.absolute` without
+    /// subsequent high-rate mouse reports merge into the waiting entry without
     /// spuriously waking the control thread on every report.
     mouse_timer_armed: bool,
     last_pen: Option<Instant>,
@@ -241,6 +245,8 @@ pub struct InputQueue {
     /// analog updates bypass ENet while button/mask transitions and any single stick or trigger
     /// returning to neutral stay on reliable ENet.
     controller_direct_state: [Option<(u16, u32, u8)>; MAX_CONTROLLERS as usize],
+    /// The slots whose last state had a button, stick or trigger in use.
+    controllers_in_use: u16,
 }
 
 impl InputQueue {
@@ -254,13 +260,12 @@ impl InputQueue {
             unbatched: false,
             motion_interval_override: None,
             relative_floor: Duration::ZERO,
-            entries: VecDeque::new(),
+            entries: Entries::default(),
+            watch: InputWatch::default(),
             next_id: 0,
             controller_batch: [None; MAX_CONTROLLERS as usize],
             relative: (0, 0),
             relative_dirty: false,
-            absolute: (0, 0, 0, 0),
-            absolute_dirty: false,
             sensors: [[SensorState::default(); MAX_MOTION_TYPES]; MAX_CONTROLLERS as usize],
             pen_buttons: 0,
             touchpad_buttons: 0,
@@ -281,6 +286,7 @@ impl InputQueue {
             direct_input: None,
             direct_scratch: Vec::with_capacity(64),
             controller_direct_state: [None; MAX_CONTROLLERS as usize],
+            controllers_in_use: 0,
         };
         let _ = queue.offer(Entry::Event(Pending::new(InputEvent::EnableHaptics)));
         queue
@@ -301,7 +307,7 @@ impl InputQueue {
         self.entries.iter().any(|entry| {
             is_mouse_entry(entry)
                 && !(allow_relative && matches!(entry, Entry::RelativeMouse))
-                && !(!allow_relative && matches!(entry, Entry::AbsoluteMouse))
+                && !(!allow_relative && matches!(entry, Entry::AbsoluteMouse(_)))
         })
     }
 
@@ -459,6 +465,27 @@ impl InputQueue {
         self.entries.is_empty() && !self.holding
     }
 
+    /// A client was handed input `age` after it was made. Past [`LATE_INPUT`] the log says so.
+    pub fn note_arrival(&mut self, kind: InputKind, age: Duration) {
+        if !self.stopped {
+            self.watch.arrived(kind, age, Instant::now());
+        }
+    }
+
+    /// The line for the log when input was late or missed since the last one.
+    pub(crate) fn watch_line(&mut self, now: Instant, ending: bool) -> Option<String> {
+        self.watch.line(now, ending)
+    }
+
+    /// [`Self::watch_line`] for a connection that ended by itself: what is still queued never
+    /// reaches the PC, and no later line says so.
+    pub(crate) fn lost_line(&mut self, now: Instant) -> Option<String> {
+        for entry in self.entries.iter() {
+            self.watch.missed(entry_kind(entry), Miss::ConnectionEnded, now);
+        }
+        self.watch.line(now, true)
+    }
+
     /// Whether input is held back for a silent host.
     pub fn is_holding(&self) -> bool {
         self.holding
@@ -479,10 +506,11 @@ impl InputQueue {
                 && (!is_release(&entry, self.touchpad_buttons)
                     || self.entries.len() >= MAX_QUEUED + RELEASE_RESERVE)
             {
+                self.watch.missed(entry_kind(&entry), Miss::QueueFull, Instant::now());
                 return Err(InputError::QueueFull);
             }
         }
-        self.entries.push_back(entry);
+        self.entries.push_back(entry, Instant::now());
         self.mouse_timer_armed = false;
         Ok(())
     }
@@ -496,7 +524,9 @@ impl InputQueue {
         }) else {
             return false;
         };
-        self.entries.remove(at);
+        if let Some((dropped, _)) = self.entries.remove(at) {
+            self.watch.missed(entry_kind(&dropped), Miss::QueueFull, Instant::now());
+        }
         true
     }
 
@@ -506,7 +536,7 @@ impl InputQueue {
 }
 
 fn is_mouse_entry(entry: &Entry) -> bool {
-    matches!(entry, Entry::RelativeMouse | Entry::AbsoluteMouse)
+    matches!(entry, Entry::RelativeMouse | Entry::AbsoluteMouse(_))
         || matches!(
             entry,
             Entry::Event(Pending {
@@ -524,7 +554,7 @@ fn entry_channel(entry: &Entry) -> u8 {
     match entry {
         Entry::Event(pending) => pending.channel,
         Entry::Controller { state, .. } => state.channel,
-        Entry::RelativeMouse | Entry::AbsoluteMouse => crate::control::wire::channel::MOUSE,
+        Entry::RelativeMouse | Entry::AbsoluteMouse(_) => crate::control::wire::channel::MOUSE,
         Entry::Motion { number, .. } => crate::control::wire::channel::SENSOR_BASE + *number,
         Entry::Text(_) => crate::control::wire::channel::UTF8,
     }

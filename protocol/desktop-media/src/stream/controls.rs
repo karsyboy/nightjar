@@ -102,6 +102,12 @@ impl Streaming {
         nightjar_policy::recovery::video_started(self.first_frame, self.plan.video_shown)
     }
 
+    /// Lowest latency really paced this stream's pictures: they waited for a refresh, and VRR and
+    /// V-Sync off left the pacing in charge.
+    pub fn paced_by_lowest_latency(&self) -> bool {
+        self.video_started() && self.pacer.paced(crate::config::FramePacing::Latency)
+    }
+
     fn connected_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -133,10 +139,8 @@ impl Streaming {
             plan
         };
         plan.microphone_muted = self.microphone_muted;
-        if crate::ios_bridge::known_foldable() {
-            // The touch mode the player picked during the stream holds after a reconnect.
-            plan.settings.touch_mode = self.settings.touch_mode;
-        }
+        // What the player picked in the stream menu holds after a reconnect.
+        MenuSettings::of(&self.settings).apply(&mut plan.settings);
         // The packets the running session negotiated: a resume of it asks for the same size and
         // probes nothing while the old one may still be live.
         plan.negotiated_packet_size =
@@ -180,6 +184,33 @@ impl Streaming {
             .get_or_insert(self.settings.bitrate_kbps);
         self.settings.bitrate_kbps = kbps;
         self.plan.settings = self.settings.clone();
+    }
+
+    /// [`LaunchPlan::start_bitrate`] of this stream; None too where the PC takes the number for
+    /// its encoder's own (over HTTP, or an older one), as a start with it would look worse.
+    pub fn start_bitrate(&self) -> Option<StartBitrate> {
+        self.rate_change
+            .as_ref()
+            .filter(|rates| rates.counts_as_start())?;
+        let pyrowave = self.facts.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_PYROWAVE != 0;
+        self.plan
+            .start_bitrate(self.facts.bitrate_kbps, pyrowave)
+            .filter(|_| !crate::second_screen::this_process())
+    }
+
+    /// The player keeps the bitrate set in this stream for the next ones.
+    pub fn keep_start_bitrate(&mut self) {
+        if self.start_bitrate() == Some(StartBitrate::Offered) {
+            let kbps = self.plan.settings.bitrate_kbps;
+            self.plan.bitrate_before_manual = Some(kbps);
+            self.start_bitrate_change = Some(kbps);
+        }
+    }
+
+    /// The bitrate the settings are to keep for the next streams, once
+    /// (`config::keep_start_bitrate`).
+    pub fn take_start_bitrate(&mut self) -> Option<u32> {
+        self.start_bitrate_change.take()
     }
 
     /// Automatic bitrate is on again: a reconnect starts from the settings' own bitrate with it.
@@ -380,6 +411,25 @@ impl Streaming {
         self.captured = self.takes_input();
     }
 
+    /// Whether the controllers are this window's. Steam's overlays in Game Mode take them without
+    /// taking its focus (`nightjar#429`).
+    pub(super) fn pads_focused(&self) -> bool {
+        crate::handheld::overlay::controllers_here(self.focused)
+    }
+
+    /// The controllers went to another window or a Steam overlay: the PC sees what they hold let
+    /// go, unless they play on in the background.
+    pub fn controllers_lost(&mut self, pads: &mut Gamepads) {
+        self.guide_menu = false;
+        if !self.settings.background_controllers {
+            pads.stop_rumble();
+            self.session.input(|q| pads.release(q));
+        } else {
+            pads.clear_local_chords(self.curtain_down());
+        }
+        self.guide_waiting = pads.guide_waiting();
+    }
+
     /// Records the window's input-focus state when the stream starts before any SDL focus event
     /// arrives (including while the Launch Curtain defers `set_capture`).
     pub fn set_focused(&mut self, focused: bool) {
@@ -522,6 +572,13 @@ impl Streaming {
         }
     }
 
+    /// Whether the stream shows more pictures than iOS may leave the screen refreshes for: the
+    /// stream's own display link accepts 60 a second, SDL's 80.
+    #[cfg(target_os = "ios")]
+    pub fn needs_full_rate(&self) -> bool {
+        self.facts.fps > 60
+    }
+
     /// Whether the stream's own display link runs, which asks iOS for the full refresh rate.
     #[cfg(target_os = "ios")]
     pub fn asks_for_full_rate(&self) -> bool {
@@ -645,6 +702,8 @@ impl Streaming {
         let mut mobile_actions = std::mem::take(&mut self.mobile.touch_actions_scratch);
         mobile_actions.clear();
         self.mobile.touch_sm.reset_contacts(&mut mobile_actions);
+        #[cfg(target_os = "ios")]
+        self.text_field.cancel_tap();
         let flush_pad = self.mobile.pad_runtime.state
             != nightjar_policy::onscreen_pad::VirtualGamepadState::default()
             || self.mobile.last_pad_sent;
@@ -746,6 +805,11 @@ impl Streaming {
     /// Current lock-free physical human-input preemption epoch.
     pub fn human_input_epoch(&self) -> u64 {
         self.direct_motion.human_input_epoch()
+    }
+
+    /// The part of [`Self::human_input_epoch`] that wasn't mouse movement. Read it second.
+    pub fn human_press_epoch(&self) -> u64 {
+        self.direct_motion.human_press_epoch()
     }
 
     /// Returns whether the physical `Ctrl+Alt+Esc` panic kill-switch was triggered (without clearing).
@@ -1067,9 +1131,14 @@ impl Streaming {
 
     /// Routes an authorized MCP `ClipboardSet` through host clipboard sync without mutating
     /// the local desktop clipboard, returning `Unsupported` when host clipboard sync is disabled.
+    /// The PC is asked what it allows first, which can take a while: `allowed` tells right
+    /// before the text goes out whether the agent is still in control.
     pub fn spawn_agent_clipboard_set(
         &self,
         text: String,
+        allowed: impl Fn() -> Result<(), (rubylight_native_api::mcp_ipc::McpErrorCode, String)>
+        + Send
+        + 'static,
         on_done: impl FnOnce(Result<(), (rubylight_native_api::mcp_ipc::McpErrorCode, String)>)
         + Send
         + 'static,
@@ -1106,6 +1175,7 @@ impl Streaming {
                                 "host clipboard sync is disabled or denied by the PC".to_owned(),
                             ));
                         }
+                        allowed()?;
                         client
                             .send_clipboard(&text)
                             .map_err(|e| (McpErrorCode::Internal, e.to_string()))
@@ -1326,7 +1396,7 @@ impl Streaming {
     ) -> Option<String> {
         if std::mem::take(&mut self.guide_menu)
             && !self.menu_visible
-            && local_controller_action_allowed(self.focused)
+            && local_controller_action_allowed(self.pads_focused())
         {
             self.toggle_menu(window, pads);
         }
@@ -1338,7 +1408,7 @@ impl Streaming {
         !self.menu_visible
             && !self.quick_suspend.paused()
             && !self.network_lost
-            && (self.focused || self.settings.background_controllers)
+            && (self.pads_focused() || self.settings.background_controllers)
     }
 
     pub fn toggle_menu(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
@@ -1348,9 +1418,8 @@ impl Streaming {
         }
         self.menu_visible = !self.menu_visible;
         if self.menu_visible {
-            // iPhone Duo: its keyboard has no key that closes it, and it came back with the menu
-            // closed for as long as the PC's field had the focus (Start's search keeps it).
-            if crate::ios_bridge::known_foldable() {
+            // Keep the keyboard closed until the next tap, even if Start keeps focus.
+            if cfg!(target_os = "ios") {
                 self.text_field.put_away();
             }
             pads.stop_rumble();
@@ -1532,6 +1601,18 @@ impl Streaming {
         Some(change)
     }
 
+    /// Writes what the user changed in the stream menu since the settings last kept it (touch input,
+    /// on-screen controls, audio haptics, video scaling) into `settings`; whether anything was.
+    pub fn keep_menu_changes(&mut self, settings: &mut config::Settings) -> bool {
+        let now = MenuSettings::of(&self.settings);
+        if now == self.menu_kept {
+            return false;
+        }
+        now.store_changes(self.menu_kept, settings);
+        self.menu_kept = now;
+        true
+    }
+
     /// The overlay opacity the user chose in the Control Center since the settings last kept it.
     pub fn take_overlay_opacity_change(&mut self) -> Option<u32> {
         (self.overlay_opacity != self.overlay_opacity_kept).then(|| {
@@ -1545,14 +1626,20 @@ impl Streaming {
         self.first_frame
     }
 
+    /// [`LaunchPlan::http_port`] of this stream's PC.
+    pub fn http_port(&self) -> u16 {
+        self.plan.http_port()
+    }
+
     /// The app this stream started or joined.
     pub fn app(&self) -> &App {
         &self.plan.app
     }
 
-    /// Whether this stream joined the game the PC runs, another device's too (`LaunchPlan::join`).
+    /// Whether this stream began by joining the game the PC runs, another device's too. A reconnect
+    /// keeps it (`LaunchPlan::joined`).
     pub fn joined(&self) -> bool {
-        self.plan.join
+        self.plan.joined
     }
 
     /// Input-only through a small ordinary stream: video and audio arrive and are discarded.

@@ -4,15 +4,19 @@
 use std::time::Instant;
 
 use nightjar_core::control::ClientMessage;
+use nightjar_desktop_config::strings::{tr, trf};
 use nightjar_desktop_ui::session_page::HostExit;
 use nightjar_desktop_ui::stream_menu::{self, Chosen, Leave};
-use nightjar_policy::http::Feature;
+use nightjar_desktop_ui::ui::{ConnectingView, Dialog, Failure, settings_line};
+use nightjar_policy::http::{AppRole, Feature};
+use rubylight_native_api::session::ActionId;
 
 use crate::logf;
-use crate::stream::{self, LaunchIntent};
+use crate::stream;
 
-use super::overlay::MenuPage;
-use super::{App, Event, send_event};
+use super::command::Recovery;
+use super::overlay::{DECODER_BUSY, MenuPage};
+use super::{App, Event, LaunchSpec, send_event};
 
 impl<'a> App<'a> {
     /// The curtain's Show PC screen: it lifts here, and a host that lifts its own is told.
@@ -52,6 +56,10 @@ impl<'a> App<'a> {
         self.release_stream_inputs();
         self.close_stream_keyboard();
         self.overlay.open = true;
+        if !self.launcher.settings.control_center_opened {
+            self.launcher.settings.control_center_opened = true;
+            let _ = self.store.save_settings(&self.launcher.settings);
+        }
         self.overlay.page = MenuPage::Grid;
         self.overlay.focus_first = true;
         self.sync_stream_input_mode();
@@ -116,6 +124,79 @@ impl<'a> App<'a> {
         });
     }
 
+    /// Whether this stream's PC tells what it knows of the stream (`GET /stream/doctor`).
+    fn doctor_offered(&self) -> bool {
+        self.running
+            .as_ref()
+            .and_then(|running| self.id_of(&running.uuid))
+            .and_then(|id| self.model.get(id)?.info.as_ref())
+            .is_some_and(|info| info.capabilities.has(Feature::StreamDoctorV2))
+    }
+
+    /// Reads what the PC knows of the stream when due, on a worker: only while the Control
+    /// Center's cards or the Stream Doctor are open.
+    pub(super) fn poll_doctor(&mut self) {
+        let every = match self.overlay.page {
+            _ if !self.overlay.open => return,
+            MenuPage::Grid => crate::doctor::PROBLEMS_EVERY,
+            MenuPage::Doctor => crate::doctor::CARD_EVERY,
+            _ => return,
+        };
+        if !self.doctor_offered() || !self.overlay.doctor.start_read(every, Instant::now()) {
+            return;
+        }
+        self.ask_doctor(crate::doctor::read);
+    }
+
+    /// The PC tries its lower bitrate for this stream, or takes the trial `undo` back.
+    pub(super) fn doctor_step(&mut self, undo: Option<String>) {
+        if self.running.is_none() || !self.overlay.doctor.start_step() {
+            return;
+        }
+        self.overlay.bitrate_by_hand = false;
+        self.ask_doctor(move |client| crate::doctor::step(client, undo));
+    }
+
+    fn ask_doctor(
+        &self,
+        ask: impl FnOnce(&nightjar_core::http::HostClient) -> crate::doctor::DoctorAnswer
+        + Send
+        + 'static,
+    ) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let (session_id, client) = (running.session_id, running.client.detached());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let answer = ask(&client);
+            send_event(&tx, Event::Doctor { session_id, answer });
+        });
+    }
+
+    /// What the TV and the PC know is wrong with the stream now, for the Control Center.
+    pub(super) fn stream_problems(&self) -> crate::doctor::Problems {
+        let Some(running) = &self.running else {
+            return crate::doctor::Problems::default();
+        };
+        let controllers = self.pads.count() > 0;
+        let shows = running.role != AppRole::InputOnly;
+        let uses = nightjar_policy::stream_problems::Uses {
+            picture: shows,
+            sound: shows,
+            input: running.role != AppRole::RemoteMonitor,
+            controller: controllers && self.pads.sends(),
+        };
+        crate::doctor::problems(
+            crate::doctor::Here {
+                picture: self.overlay.stalled.then(|| tr(DECODER_BUSY)),
+                sound_refused: running.media.sound_refused(),
+                controllers_off: self.stream_controllers_off.clone().filter(|_| controllers),
+            },
+            &self.overlay.doctor.problems(uses, Instant::now()),
+        )
+    }
+
     /// Sends one guest action, or keeps it until the read or action out answers.
     pub(super) fn guest_action(&mut self, action: nightjar_core::http::GuestAction) {
         let Some((session_id, uuid)) = self.stream_native() else {
@@ -162,7 +243,7 @@ impl<'a> App<'a> {
         };
         let client = match self.hosts.client(&uuid) {
             Ok(client) => client,
-            Err(e) => return self.toast(format!("Could not change the PC’s audio: {e}")),
+            Err(e) => return self.toast(trf("Could not change the PC’s audio: {}", &[&e])),
         };
         self.overlay.host_audio.busy = true;
         let tx = self.tx.clone();
@@ -179,6 +260,7 @@ impl<'a> App<'a> {
 
     pub(super) fn close_menu(&mut self) {
         self.overlay.open = false;
+        self.pads.forget_buttons();
         self.overlay.center.closed();
         self.overlay.page = MenuPage::Grid;
         self.overlay.menu_focus = None;
@@ -186,15 +268,40 @@ impl<'a> App<'a> {
         self.dirty = true;
     }
 
+    /// Whether leaving this stream also quits its game, as Quit game when I leave on its page says.
+    pub(super) fn disconnect_quits(&self) -> bool {
+        let (Some(running), Some(spec)) = (&self.running, self.running_launch) else {
+            return false;
+        };
+        self.model
+            .get(spec.host)
+            .is_some_and(|host| leaving_quits(&host.record, &running.app_uuid, spec))
+    }
+
+    /// The player leaves the stream, with Disconnect in the Control Center or with the quit combo:
+    /// Nightjar asks first when that would also quit the game. `answer` is the player's to that
+    /// question. All of them come through here, so none can skip it.
+    pub(super) fn menu_disconnect(&mut self, answer: Option<bool>) {
+        let quits = self.disconnect_quits();
+        match disconnect_step(quits, self.overlay.open, answer) {
+            DisconnectStep::Leave => self.end_stream(quits, None),
+            DisconnectStep::Show { page, open_menu } => {
+                if open_menu {
+                    self.open_menu();
+                }
+                self.overlay.page = page;
+                self.overlay.focus_first = true;
+            }
+        }
+    }
+
     pub(super) fn menu_back(&mut self) {
-        if self.overlay.page == MenuPage::Grid {
-            self.close_menu();
-        } else if self.overlay.page == MenuPage::Editor {
-            self.overlay.page = MenuPage::Shortcuts;
-            self.overlay.focus_first = true;
-        } else {
-            self.overlay.page = MenuPage::Grid;
-            self.overlay.focus_first = true;
+        match self.overlay.page.back() {
+            None => self.close_menu(),
+            Some(page) => {
+                self.overlay.page = page;
+                self.overlay.focus_first = true;
+            }
         }
         self.dirty = true;
     }
@@ -218,16 +325,23 @@ impl<'a> App<'a> {
         self.pads.stop_motion(self.sdl);
         self.restore_pads();
         let uuid = running.uuid.clone();
+        let app_name = running.app_name.clone();
+        let mode = settings_line((
+            running.width,
+            running.height,
+            running.fps,
+            self.overlay.bitrate_kbps,
+        ));
         let quit = if quit {
             match self.hosts.client(&uuid) {
                 Ok(client) => {
-                    self.toast("Closing the game on the PC…".to_owned());
+                    self.toast(tr("Closing the game on the PC…").to_owned());
                     Some((client, self.tx.clone(), uuid.clone()))
                 }
                 Err(e) => {
                     // No client to ask the PC with: say so instead of ending the stream
                     // and leaving the game open in silence.
-                    self.launcher.message("The game was not closed", e);
+                    self.launcher.message(tr("Could not quit the game"), e);
                     None
                 }
             }
@@ -237,7 +351,7 @@ impl<'a> App<'a> {
         let quitting = quit.is_some();
         stream::stop(running, quit);
         if let Some(message) = message {
-            self.launcher.message("Stream ended", message);
+            self.show_stream_end(app_name, mode, message);
         }
         // When quitting, the app list is refreshed by the `Event::Quit` answer once the
         // PC has actually closed the game; refreshing here would read the list while the
@@ -249,36 +363,91 @@ impl<'a> App<'a> {
         self.dirty = true;
     }
 
+    /// A stream nobody ended: the card of a failed start says why and leads back into the game.
+    fn show_stream_end(&mut self, app: String, mode: String, message: String) {
+        // The card's button starts what `failed` holds, so it never comes up under another prompt.
+        match self.running_launch.map(LaunchSpec::again) {
+            Some(spec) if matches!(self.launcher.dialog, Dialog::None) => {
+                self.failed = Some(spec);
+                let view = ConnectingView {
+                    app,
+                    host: self.host_name(spec.host),
+                    stage: String::new(),
+                    host_id: spec.host,
+                    app_id: spec.app,
+                    notice: None,
+                    hint: None,
+                };
+                self.launcher
+                    .connection_failed(view, message, Some(mode), Failure::Stream);
+            }
+            _ => self.launcher.ask_after(Dialog::Message {
+                title: tr("The stream ended").into(),
+                body: message,
+            }),
+        }
+    }
+
     pub(super) fn reconnect(&mut self) {
-        let launch = self.running_launch;
+        let launch = self.running_launch.map(LaunchSpec::again);
         self.end_stream(false, None);
         if let Some(spec) = launch {
-            self.launch(
-                spec.host,
-                spec.app,
-                LaunchIntent {
-                    resume_only: true,
-                    ..Default::default()
-                },
-            );
+            self.launch(spec.host, spec.app, spec.intent);
+        }
+    }
+
+    /// The connection ended by itself: a stream that lost it comes back on its own when it may, and
+    /// else its card says why.
+    pub(super) fn stream_dropped(&mut self, code: i32, reason: Option<String>) {
+        let recovery = self.running.as_ref().and_then(|running| {
+            let frames = running.media.frames.load(std::sync::atomic::Ordering::Relaxed);
+            stream::recovery_after(
+                running.recovery.as_ref(),
+                self.stream_auto_reconnect && !self.background,
+                code,
+                frames,
+                self.overlay.started.elapsed().as_millis() as u64,
+                stream::now_ms(),
+            )
+            .map(|backoff| Recovery {
+                backoff,
+                bitrate_kbps: running.bitrate_kbps,
+            })
+        });
+        let (Some(recovery), Some(spec)) = (recovery, self.running_launch.map(LaunchSpec::again))
+        else {
+            self.end_stream(false, reason);
+            return;
+        };
+        logf!("the connection was lost: reconnecting");
+        self.end_stream(false, None);
+        self.launch_with(spec.host, spec.app, spec.intent, Some(recovery));
+        if self.connecting.is_none()
+            && let Some(body) = reason
+        {
+            // The PC or the game is gone from the list: there is nothing to go back to.
+            self.launcher.ask_after(Dialog::Message {
+                title: tr("The stream ended").into(),
+                body,
+            });
         }
     }
 
     pub(super) fn went_to_background(&mut self) {
-        if self.launcher.settings_dirty {
-            let _ = self.store.save_settings(&self.launcher.settings);
-            self.launcher.settings_dirty = false;
-        }
         if self.running.is_some() {
             logf!("went to the background: stopping the stream, the game keeps running");
             self.end_stream(
                 false,
-                Some("The stream stopped when Nightjar went to the background. The game is still running on the PC: choose it to continue.".into()),
+                Some(nightjar_desktop_config::failure_text::left_app_text().into()),
             );
         }
         if let Some(connecting) = self.connecting.take() {
             connecting.interrupt.interrupt();
             self.restore_pads();
+        }
+        // Last, so a save that fails is said beside the card of the stream that ended.
+        if std::mem::take(&mut self.launcher.settings_dirty) {
+            self.save_settings();
         }
     }
 
@@ -287,7 +456,7 @@ impl<'a> App<'a> {
             Chosen::Tile("keyboard") => self.open_stream_keyboard(),
             Chosen::Tile("overlay") => {
                 self.launcher.settings.overlay = !self.launcher.settings.overlay;
-                let _ = self.store.save_settings(&self.launcher.settings);
+                self.save_settings();
             }
             Chosen::Tile("reconnect") => self.reconnect(),
             Chosen::Tile(id) if crate::extras::QuickSuspend::is_tile(id) => {
@@ -299,7 +468,7 @@ impl<'a> App<'a> {
             Chosen::Tile("save_clip") => {
                 let request = self.overlay.replay.request(rubylight_protocol::stream_dvr::Op::SaveClip);
                 self.send_control(ClientMessage::StreamDvr(request));
-                self.toast("Saving the last moments as a clip on the PC…".to_owned());
+                self.toast(tr("Saving clip…").to_owned());
             }
             Chosen::Tile("record") => {
                 let op = if self.overlay.replay.recording() {
@@ -328,9 +497,9 @@ impl<'a> App<'a> {
                 self.overlay.page = MenuPage::Commands;
                 self.overlay.focus_first = true;
             }
-            Chosen::Tile("disconnect") => self.end_stream(false, None),
+            Chosen::Tile("disconnect") => self.menu_disconnect(None),
             Chosen::Tile("picture") => {
-                self.toast("Picture: the TV’s settings key opens its picture settings.".to_owned())
+                self.toast(tr("The settings key on the remote opens the TV’s picture settings.").to_owned())
             }
             Chosen::Tile(id) => {
                 if let Some(exit) = [HostExit::End, HostExit::CloseGame, HostExit::QuitApp]
@@ -360,7 +529,7 @@ impl<'a> App<'a> {
     pub(super) fn menu_leave(&mut self, leave: Leave) {
         match leave {
             Leave::Close => self.close_menu(),
-            Leave::Disconnect => self.end_stream(false, None),
+            Leave::Disconnect => self.menu_disconnect(None),
             Leave::Exit(exit) => {
                 self.overlay.page = MenuPage::Confirm(exit);
                 self.overlay.focus_first = true;
@@ -375,25 +544,37 @@ impl<'a> App<'a> {
             return;
         }
         match exit {
-            HostExit::End => self.session_action(rubylight_native_api::session::ActionId::End),
-            HostExit::CloseGame => {
-                self.session_action(rubylight_native_api::session::ActionId::CloseGame)
-            }
+            HostExit::End => self.session_action(ActionId::End),
+            HostExit::CloseGame => self.session_action(ActionId::CloseGame),
             HostExit::QuitApp => self.end_stream(true, None),
         }
     }
 
-    /// Asks the PC for another bitrate mid-stream; its answer comes back as `Event::Bitrate`.
+    /// Asks the PC for another bitrate mid-stream; its answer comes back as `Event::RateChange`,
+    /// or as `Event::Bitrate` from a PC that takes it over HTTP only.
     pub(super) fn set_bitrate(&mut self, kbps: u32) {
         let Some(running) = &self.running else {
             return;
         };
+        if self.overlay.rates.offered {
+            let request = self.overlay.rates.change(kbps, Instant::now());
+            match running.session.send(ClientMessage::RateChange(request)) {
+                Ok(()) => self.overlay.bitrate_busy = true,
+                Err(e) => {
+                    self.overlay.rates.unsent();
+                    self.bitrate_answered(Err(e.to_string()), false);
+                }
+            }
+            return;
+        }
         let session_id = running.session_id;
         self.overlay.bitrate_busy = true;
         let client = running.client.detached();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = client.set_bitrate(kbps).map_err(|e| e.to_string());
+            let result = client
+                .set_bitrate(kbps)
+                .map_err(|e| crate::power::native_error(&e));
             send_event(&tx, Event::Bitrate { session_id, result });
         });
     }
@@ -405,7 +586,7 @@ impl<'a> App<'a> {
             .map(|name| nightjar_policy::shortcuts::key_code(name))
             .collect::<Option<Vec<u16>>>()
         else {
-            self.toast("This shortcut has a key the TV cannot send.".to_owned());
+            self.toast(tr("This shortcut has a key a TV can’t send.").to_owned());
             return;
         };
         let mut codes = codes;
@@ -458,7 +639,7 @@ impl<'a> App<'a> {
 
     /// A native session action (End session, Close game) on a worker, registered under
     /// [`stream::spawn_host_teardown`] before ending the stream so relaunch/shutdown wait for it.
-    fn session_action(&mut self, action: rubylight_native_api::session::ActionId) {
+    fn session_action(&mut self, action: ActionId) {
         let Some(running) = &self.running else {
             return;
         };
@@ -468,7 +649,12 @@ impl<'a> App<'a> {
         stream::spawn_host_teardown(move || {
             if let Err(e) = client.session_action(action) {
                 logf!("session action {action:?}: {e}");
-                send_event(&tx, Event::Toast(format!("The PC refused: {e}")));
+                let what = match action {
+                    ActionId::CloseGame => tr("Could not quit the game"),
+                    _ => tr("Could not end the session"),
+                };
+                let why = crate::power::native_error(&e);
+                send_event(&tx, Event::Toast(format!("{what}. {why}")));
             }
             send_event(&tx, Event::RefreshHost { uuid });
         });
@@ -481,7 +667,7 @@ impl<'a> App<'a> {
             return;
         };
         if let Err(e) = running.session.send(message) {
-            self.toast(format!("The PC could not be asked: {e}"));
+            self.toast(trf("Could not ask the PC: {}", &[&e]));
         }
     }
 
@@ -490,7 +676,8 @@ impl<'a> App<'a> {
             return;
         };
         let Some(payload) = server_command_payload(index, running.one_byte_commands) else {
-            self.toast("Could not send the command: command index out of range.".to_owned());
+            let why = tr("Not available right now.");
+            self.toast(trf("Could not send the command: {}", &[&why]));
             return;
         };
         let sent = running
@@ -498,24 +685,70 @@ impl<'a> App<'a> {
             .send(nightjar_core::control::ClientMessage::ServerCommand(payload));
         let name = running.server_commands.get(index).cloned().unwrap_or_default();
         self.toast(match sent {
-            Ok(()) => format!("Sent ‘{name}’ to the PC."),
-            Err(e) => format!("Could not send the command: {e}"),
+            Ok(()) => trf("Sent ‘{}’ to the PC.", &[&name]),
+            Err(e) => trf("Could not send the command: {}", &[&e]),
         });
     }
+}
+
+/// What leaving the stream does next.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DisconnectStep {
+    Leave,
+    /// `open_menu`: the page is in the Control Center, which is still closed after the quit combo.
+    Show {
+        page: MenuPage,
+        open_menu: bool,
+    },
+}
+
+pub(super) fn disconnect_step(
+    quits: bool,
+    menu_open: bool,
+    answer: Option<bool>,
+) -> DisconnectStep {
+    let page = match answer {
+        Some(false) => MenuPage::Grid,
+        // Unsaved progress goes with the game, so one press never does it.
+        None if quits => MenuPage::ConfirmDisconnect,
+        _ => return DisconnectStep::Leave,
+    };
+    DisconnectStep::Show {
+        page,
+        open_menu: !menu_open,
+    }
+}
+
+/// Leaving quits the game when its page says so, except beside another device's stream: that
+/// device still plays it.
+pub(super) fn leaving_quits(
+    record: &nightjar_desktop_config::config::HostRecord,
+    app_uuid: &str,
+    spec: LaunchSpec,
+) -> bool {
+    !spec.intent.join_running
+        && nightjar_policy::launch::quits_on_leave(
+            record.quits_on_leave(app_uuid, spec.app),
+            nightjar_policy::launch::Role::Stream,
+            true,
+            false,
+        )
 }
 
 /// Onboarding toast text when a stream starts, naming the real Control Center chord
 /// (`Start + Back`, matching `shortcuts::stream_controls_mask()`) rather than the Quit chord.
 pub(super) fn stream_controls_hint(pad_count: usize, capture_system_keys: bool) -> &'static str {
     match (pad_count > 0, capture_system_keys) {
-        (false, true) => "Hold BACK on the remote, or Ctrl+Alt+Shift+Tab, opens the Control Center.",
-        (true, true) => {
-            "Hold BACK on the remote, or Start + Back on the controller, opens the Control Center."
+        (false, true) => {
+            tr("Hold BACK on the remote, or Ctrl+Alt+Shift+Tab, opens the Control Center.")
         }
-        (false, false) => "BACK on the remote opens the Control Center.",
-        (true, false) => {
-            "BACK on the remote, or Start + Back on the controller, opens the Control Center."
-        }
+        (true, true) => tr(
+            "Hold BACK on the remote, or Start + Back on the controller, opens the Control Center.",
+        ),
+        (false, false) => tr("BACK on the remote opens the Control Center."),
+        (true, false) => tr(
+            "BACK on the remote, or Start + Back on the controller, opens the Control Center.",
+        ),
     }
 }
 

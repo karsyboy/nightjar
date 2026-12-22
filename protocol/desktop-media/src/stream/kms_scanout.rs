@@ -1,5 +1,5 @@
 //! A stream's pictures straight on a display plane, drawing through KMS (`crate::kms`): each
-//! decoded VA-API picture's DMA-BUFs become a framebuffer that an atomic commit puts on a plane
+//! decoded picture's DMA-BUFs become a framebuffer that an atomic commit puts on a plane
 //! of the window's CRTC, with no copy and no draw. The overlay, the stream menu and notices go on
 //! an ARGB8888 plane above it, painted by egui into memory with SDL's software renderer and copied
 //! into one of two dumb buffers. The connector gets content type Game, `VRR_ENABLED` with the
@@ -73,7 +73,7 @@ pub fn possible(video_planes: bool, renderer_name: &str) -> Result<(), String> {
 }
 
 /// What a stream's settings ask of the renderer that pictures on a plane would pass by: shader
-/// upscaling, Frame Warp, and the 4:4:4 paths the renderer rebuilds or converts.
+/// upscaling, Frame Warp, motion cover, and the 4:4:4 paths the renderer rebuilds or converts.
 pub fn renderer_work(settings: &crate::config::Settings) -> Option<&'static str> {
     [
         // MetalFX is macOS's and never runs here: as Bilinear, as `kms::without_gpu` keeps it.
@@ -85,6 +85,7 @@ pub fn renderer_work(settings: &crate::config::Settings) -> Option<&'static str>
             "Upscaling",
         ),
         (settings.frame_warp, "Frame Warp"),
+        (settings.motion_cover, "Smooth over lost frames"),
         (settings.codec.is_pyrowave(), "PyroWave"),
         (settings.prefer_yuv444, "4:4:4 full color"),
     ]
@@ -510,7 +511,7 @@ impl Scanout {
     }
 
     /// Readies `decoded` for the next commit, engaging on the first picture. A picture that is
-    /// not a VA-API DMA-BUF export, or fails, gives the planes up (the stream goes back to the
+    /// not a DMA-BUF export, or fails, gives the planes up (the stream goes back to the
     /// renderer) and says why.
     pub fn prepare(
         &mut self,
@@ -551,18 +552,16 @@ impl Scanout {
             .picture
             .frame()
             .ok_or("the picture is not a decoded frame")?;
-        let export = frame
-            .dmabuf()
-            .ok_or("the picture is not a VA-API DMA-BUF export")?;
+        let export = frame.dmabuf().ok_or("the picture has no DMA-BUF export")?;
         let info = frame.info();
         let visible = decoded.visible.unwrap_or((info.width, info.height));
-        // A kept framebuffer is found without exporting the surface again: only a new one exports.
-        let (key, generation) = (
-            FbKey {
-                surface: export.surface(),
-            },
-            export.generation(),
-        );
+        // VA-API can look up a surface without exporting. PRIME already has its
+        // descriptor, and a different column height requires another framebuffer.
+        let key = match export.prime_inodes {
+            Some(pair) => FbKey::Prime(pair, export.descriptor()?.objects[0].drm_format_modifier),
+            None => FbKey::Vaapi(export.surface()),
+        };
+        let generation = export.generation();
         let color = (decoded.setup.color_space, decoded.setup.color_range);
         if self.engaged.is_none() {
             let (layout, fds, n) = Self::export_layout(export)?;
@@ -914,6 +913,16 @@ impl Scanout {
         let period_us =
             late_commit::period_us_from_hz(self.engaged.as_ref()?.snapshot.mode.refresh_hz())?;
         self.late_commit.wait_until_us(now_us, period_us)
+    }
+
+    /// How long before the refresh a picture is committed now (µs), while commits block on it.
+    pub fn commit_margin_us(&self) -> Option<u64> {
+        if !self.blocks_on_picture_flip() {
+            return None;
+        }
+        let period_us =
+            late_commit::period_us_from_hz(self.engaged.as_ref()?.snapshot.mode.refresh_hz())?;
+        Some(self.late_commit.margin_us(period_us))
     }
 
     /// Stateful counterpart of [`Self::late_commit_at_us`] for `Streaming::present()`: records the

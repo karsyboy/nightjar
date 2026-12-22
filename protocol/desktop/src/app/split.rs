@@ -76,6 +76,12 @@ impl SplitScreen {
         self.other.is_some() && self.starting.is_none()
     }
 
+    /// The other side's stream and its controllers, once it plays.
+    pub(crate) fn other_with_pads(&mut self) -> Option<(&mut Streaming, &mut Gamepads)> {
+        let (other, _) = self.other.as_mut()?;
+        Some((other, &mut self.other_pads))
+    }
+
     /// Whether the other side's controllers hold this one.
     fn other_has_pad(&self, id: SDL_JoystickID) -> bool {
         self.other_pads.pads.iter().any(|p| p.id == id)
@@ -92,8 +98,8 @@ fn pad_of(event: &SDL_Event) -> Option<SDL_JoystickID> {
     // SAFETY: reading the type, then the device member every joystick and gamepad event begins with.
     unsafe {
         let kind = event.r#type;
-        (kind >= SDL_EVENT_JOYSTICK_AXIS_MOTION.0
-            && kind <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED.0)
+        (SDL_EVENT_JOYSTICK_AXIS_MOTION.0..=SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED.0)
+            .contains(&kind)
             .then_some(event.gdevice.which)
     }
 }
@@ -671,7 +677,7 @@ impl App {
         // SAFETY: a live window.
         let flags = unsafe { SDL_GetWindowFlags(window) };
         let away = flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0;
-        let focused = launcher::window_input_focused(flags);
+        let focused = flags & SDL_WINDOW_INPUT_FOCUS != 0;
         let SplitScreen {
             other, other_pads, ..
         } = split;
@@ -682,12 +688,19 @@ impl App {
         other.drain_notices(other_pads, away, false);
         other.pump();
         other.tick_controller_mouse(other_pads);
+        // As `stream_frame` does for its own: a held button or stick keeps them in use.
+        let background = self.launcher.settings.background_controllers;
+        if handheld::overlay::has_controllers()
+            || controllers_allowed_for(other, window, background)
+        {
+            other.direct_motion.keep_pads_in_use(|| other_pads.held());
+        }
         // Its statistics, drawn in its half by the side that presents.
         if other.update_overlay() && other.overlay_visible {
             other.note_overlay_updated();
         }
-        if let Some((_, at)) = &other.toast
-            && at.elapsed() > stream::TOAST_SHOWN
+        if let Some((text, at)) = &other.toast
+            && at.elapsed() > strings::notice_shown(text)
             && !other.network_lost
         {
             other.toast = None;
@@ -1097,6 +1110,14 @@ impl App {
         let layout = split.setup.layout;
         // SAFETY: reading the type, then the member that type names.
         let kind = SDL_EventType(unsafe { event.r#type });
+        if matches!(
+            kind,
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_AXIS_MOTION
+        ) && handheld::overlay::has_controllers()
+        {
+            // A Steam overlay over the window has the controllers.
+            return true;
+        }
         let mut moved: Option<(Input, policy::SelectorPress)> = None;
         let mut close = false;
         match kind {
@@ -1394,6 +1415,9 @@ pub(crate) fn split_views<'a>(
     }));
     // On display planes the other side's picture goes on its own plane in the presenting side's
     // commit; else a picture due on either side makes the frame the renderer draws both into.
+    if presenting.split_rests(renderer, other) {
+        return Some((other, other_pads));
+    }
     if !presenting.split_planes_peer(other) && other.split_due(nightjar_core::session::now_us()) {
         presenting.needs_redraw = true;
     }

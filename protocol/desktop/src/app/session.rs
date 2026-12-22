@@ -6,9 +6,61 @@ mod loop_times;
 pub(crate) use loop_times::LoopTimes;
 mod runtime;
 pub(crate) use runtime::{PendingEnd, StreamDiskIo, TimerResolution};
-use runtime::{REASON_WAIT, save_stream_settings};
+use runtime::{REASON_WAIT, StreamAgain, save_stream_settings};
 
 impl App {
+    fn connected_pad_style(&self) -> crate::glyphs::Style {
+        crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand))
+    }
+
+    /// The connecting screen's line on how to open the Control Center with the input in hand: until
+    /// it was opened once on this device, and not for an input-only session, on the way back into a
+    /// stream (`kept`) nor on the second screen. None for a finger: iPhone and iPad show a button
+    /// over the stream.
+    pub(crate) fn connecting_hint(
+        &self,
+        settings: &config::Settings,
+        role: nightjar_core::http::AppRole,
+    ) -> Option<String> {
+        use nightjar_core::http::AppRole;
+        if self.launcher.settings.control_center_opened
+            || role == AppRole::InputOnly
+            || self.kept.menu.is_some()
+            || second_screen::this_process()
+        {
+            return None;
+        }
+        // The stream drops what a controller does with Controllers off and as a remote monitor.
+        let pads = settings.controllers && role != AppRole::RemoteMonitor;
+        let source = self.launcher.input_source;
+        let style = match source {
+            input_source::InputSource::Pad(style) => Some(style),
+            _ => handheld::gamescope().then(|| self.connected_pad_style()),
+        };
+        style
+            .filter(|_| pads)
+            .and_then(|style| {
+                styled_pad_menu_hint(
+                    style,
+                    settings.gamepad_menu_combo,
+                    settings.gamepad_quit_combo,
+                )
+            })
+            .or_else(|| {
+                (cfg!(target_os = "tvos") && source == input_source::InputSource::Remote)
+                    .then(|| tr("Play/Pause on the remote opens the Control Center").to_owned())
+            })
+            .or_else(|| {
+                // A finger on iOS reads as no source, which elsewhere is a mouse beside a keyboard.
+                let keys = source.names_keys()
+                    && (!cfg!(target_os = "ios") || source == input_source::InputSource::Keyboard);
+                let chord = keys
+                    .then(|| shortcuts::chord_for(Scope::Stream, Action::StreamControls))
+                    .flatten()?;
+                Some(trf("{} opens the Control Center", &[&chord.text()]))
+            })
+    }
+
     pub(crate) fn begin_stream(
         &mut self,
         connecting: Connecting,
@@ -27,6 +79,12 @@ impl App {
         self.work.set_stream_audio_suppressed(true);
         ui::feedback_hook::set_stream_active(&self.gui.ctx, true);
         self.overlay = StreamOverlay::default();
+        // Connection can finish before the next launcher frame. A queued
+        // Back press must not escape to the overlay or the returning launcher.
+        self.gui.cancel_launcher_nav();
+        self.stick_nav.clear();
+        self.trigger_nav.clear();
+        self.nav_repeat.clear();
         // Discard any launcher-side SC26 trackpad deltas and cancel any held launcher click state
         // cleanly before the stream starts (`nightjar#418`).
         let _ = self.pads.take_sc26_pointer_events();
@@ -134,7 +192,12 @@ impl App {
             outcome.host_packed444_modes,
         );
         if let Some(host) = self.hosts.get_mut(connecting.host_id)
-            && full_chroma::started(&mut host.record, packed, describe_modes)
+            && full_chroma::started(
+                &mut host.record,
+                packed,
+                describe_modes,
+                self.packed_note.is_some() && !settings.hide_connection_warnings,
+            )
         {
             self.save_hosts();
         }
@@ -271,7 +334,7 @@ impl App {
         if notices_changed || frame_warp_changed || color_changed {
             self.save_hosts();
         }
-        let hdr_note = std::mem::take(&mut self.hdr_note).then(|| tr(HDR_OFF_NOTE));
+        let hdr_note = self.hdr_note.take();
         #[cfg(target_os = "linux")]
         let decoder_notes =
             self.linux_stream_start(&settings, pacing == stream::present::PacingMode::Vsync);
@@ -288,6 +351,7 @@ impl App {
         let dock_vrr_note = self.dock_vrr_note.take();
         let kms_notes = std::mem::take(&mut self.kms_notes);
         let notices: Vec<&str> = hdr_note
+            .as_deref()
             .into_iter()
             .chain(kms_notes.iter().map(String::as_str))
             .chain(packed_note.as_deref())
@@ -334,16 +398,10 @@ impl App {
         let pad = (handheld::gamescope()
             || (cfg!(target_os = "tvos") && matches!(source, input_source::InputSource::Pad(_))))
         .then(|| {
-            let style =
-                crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand));
-            // Start+Back as a PlayStation or Switch controller names them (Options+Share).
-            let start_back = (style != crate::glyphs::Style::Xbox)
-                .then(|| style.chord(&[style.start(), style.select()]));
-            pad_menu_hint(
+            styled_pad_menu_hint(
+                self.connected_pad_style(),
                 self.pads.menu_combo(),
                 self.pads.quit_combo(),
-                start_back,
-                |combo| style.quit_combo(combo),
             )
         })
         .flatten()
@@ -357,7 +415,10 @@ impl App {
             (!notices.is_empty()).then_some(notices.as_str()),
             pad,
             source.names_keys(),
-        ) {
+        )
+        // HDR was asked for and is off: said also where the start's notices are hidden.
+        .or(hdr_note)
+        {
             streaming.show_toast(toast);
         }
         // Controllers this PC has no player slot for: said below the start's own notice.
@@ -431,6 +492,9 @@ impl App {
                 &settings,
                 wishes,
             );
+            if streaming.kms.is_some() {
+                streaming.send_display_caps(self.renderer);
+            }
         }
         self.loop_times = LoopTimes::default();
         self.streaming = Some((streaming, TimerResolution::begin()));
@@ -609,6 +673,7 @@ impl App {
         // The lock watch belongs to the stream: stop it with the stream, so no
         // observer or poller outlives the stream it was started for.
         drop(self.session_lock.take());
+        self.launcher.lowest_latency_paced |= streaming.paced_by_lowest_latency();
         // Left for the controller editor: Settings opens at its section, and the game keeps running.
         let settings_after = streaming.settings_after.take();
         let install_host_update = std::mem::take(&mut self.overlay.install_host_update);
@@ -633,6 +698,8 @@ impl App {
         };
         // The stream doctor's report when it found something, unless the stream goes on.
         let health = streaming.health_summary().filter(|_| reconnect.is_none());
+        let http_port = streaming.http_port();
+        let again = StreamAgain::of(&streaming).filter(|_| reconnect.is_none());
         eprintln!(
             "nightjar: stream ended ({})",
             match &exit {
@@ -776,10 +843,10 @@ impl App {
                     None
                 }
                 Exit::User | Exit::Reconnect | Exit::Ended(None) => None,
-                Exit::Terminated(code) => stream::termination_text(code),
+                Exit::Terminated(code) => stream::termination_text(code, http_port),
                 // Not reconnecting after all (minimized since the network came back): the connection is lost.
                 Exit::NetworkReturned => {
-                    stream::termination_text(nightjar_core::session::error::FAILED)
+                    stream::termination_text(nightjar_core::session::error::FAILED, http_port)
                 }
                 Exit::RenderDeviceLost(message) | Exit::Ended(Some(message)) => Some(message),
             };
@@ -790,20 +857,19 @@ impl App {
                         seq,
                         ended,
                         health,
+                        again,
                         until: Instant::now() + REASON_WAIT,
                     });
                 }
-                _ => {
-                    if let Some((title, body)) =
-                        stream::doctor::after_stream(ended, health).filter(|_| self.running)
-                    {
-                        self.launcher.message(title, body);
-                    }
-                }
+                _ if self.running => self.show_stream_end(ended, health, None, again),
+                _ => {}
             }
         }
-        // egui forgets held modifiers from before the stream.
-        self.gui.push(egui::Event::WindowFocused(true));
+        // Gameplay can consume focus changes without sending them to egui.
+        // SAFETY: the launcher owns the same live SDL window on the main thread.
+        let (flags, has_keyboard) = unsafe { (SDL_GetWindowFlags(self.window), SDL_HasKeyboard()) };
+        self.gui
+            .set_launcher_focus(launcher::launcher_focus_after_stream(flags, has_keyboard));
         self.launcher.refocus();
     }
 
@@ -812,6 +878,7 @@ impl App {
         // A second screen that fails during the stream says so on it; the launcher's frames
         // only run again once the stream has ended.
         self.second_screen_step();
+        self.follow_steam_overlay();
         // Split screen: the other side runs on, and the keyboard's side presents.
         self.split_step();
         let window = self.window;
@@ -854,7 +921,7 @@ impl App {
             };
             #[cfg(target_os = "ios")]
             if streaming.settings.hdr {
-                startup::follow_headroom(window);
+                startup::follow_headroom(window, &info);
             }
             // iPhone Duo half open with the fold lying across the window (a stream in portrait):
             // the picture stands above the fold and the on-screen controls below it. With the
@@ -926,7 +993,7 @@ impl App {
         } else {
             unsafe { SDL_GetWindowFlags(window) }
         };
-        let focused = launcher::window_input_focused(win_flags);
+        let focused = launcher::controllers_focused(win_flags);
         let away = win_flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0;
         let local_overlay_open =
             self.overlay.pc_keyboard.visible || self.overlay.radial_wheel.is_overlay_visible();
@@ -1072,11 +1139,14 @@ impl App {
                 .disk_io
                 .request_problem_report(header, &self.waker);
         }
-        let pad_active = super::controllers_allowed_for(
-            streaming,
-            self.window,
-            self.launcher.settings.background_controllers,
-        );
+        // Under a Steam overlay they are still read, and dropped: what is pressed in it must not
+        // arrive together once it closes.
+        let pad_active = handheld::overlay::has_controllers()
+            || super::controllers_allowed_for(
+                streaming,
+                self.window,
+                self.launcher.settings.background_controllers,
+            );
         self.poll_mcp_bridge_streaming();
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
@@ -1111,6 +1181,12 @@ impl App {
             radial_enabled
                 || self.overlay.radial_wheel.phase() != nightjar_policy::radial_wheel::Phase::Idle,
         );
+        if pad_active {
+            // A controller that only holds a button or stick sends nothing, yet it is in use.
+            streaming
+                .direct_motion
+                .keep_pads_in_use(|| self.pads.held());
+        }
         let direct_pad_us = streaming.direct_motion.last_pad_activity_us();
         // The launch curtain's ring turns as the menu animates; PC keyboard, radial wheel, and MCP
         // agent banner also drive interactive local UI.
@@ -1150,7 +1226,6 @@ impl App {
             Some(other) => split_wait(wait, other.wait()),
             None => wait,
         };
-        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         let wait = match wait {
             stream::Wait::For(d) => {
                 let mut d = d;
@@ -1174,10 +1249,11 @@ impl App {
                 if self.pads.has_sc26() && (pad_active || menu_visible) {
                     d = d.min(Duration::from_millis(16));
                 }
-                if let Some(flush_in) = self
-                    .overlay
-                    .disk_io
-                    .next_flush_in(Instant::now(), pointer_dragging)
+                if self.overlay.disk_io.has_pending_saves()
+                    && let Some(flush_in) = self
+                        .overlay
+                        .disk_io
+                        .next_flush_in(Instant::now(), self.gui.ctx.dragged_id().is_some())
                 {
                     d = d.min(flush_in);
                 }
@@ -1297,6 +1373,7 @@ impl App {
                 }
             }
         }
+        let deck_motion_off = self.claim_deck_motion_notice();
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
@@ -1331,13 +1408,47 @@ impl App {
                 streaming.note_overlay_updated();
             }
         }
-        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+        if let Some(kbps) = streaming.take_start_bitrate() {
+            let network = self
+                .launcher
+                .network
+                .kind(&self.launcher.profiles.home_wifi);
+            let app = streaming.app();
+            let saved = match config::keep_start_bitrate(
+                kbps,
+                (&app.uuid, app.id),
+                self.hosts
+                    .get_mut(streaming.host_id)
+                    .map(|host| &mut host.record),
+                self.launcher.profiles.profile_mut(network),
+                &mut self.launcher.settings,
+            ) {
+                config::StartBitrateLayer::Game | config::StartBitrateLayer::Pc => {
+                    save_hosts(&self.store, &self.hosts)
+                }
+                config::StartBitrateLayer::Profile => {
+                    self.store.save_profiles(&self.launcher.profiles)
+                }
+                config::StartBitrateLayer::Main => {
+                    self.overlay
+                        .disk_io
+                        .schedule_settings(Instant::now(), true, false);
+                    Ok(())
+                }
+            };
+            if let Err(e) = saved {
+                eprintln!("nightjar: keeping the bitrate failed: {e}");
+                if first_save_failure(&mut self.save_failed_told) {
+                    streaming.show_toast(save_failed_text(self.store.dir()));
+                }
+            }
+        }
         save_stream_settings(
             &mut self.launcher.settings,
             &self.store,
             &mut self.overlay.disk_io,
             streaming,
-            pointer_dragging,
+            || self.gui.ctx.dragged_id().is_some(),
             self.overlay.osc_editor.active,
             &self.waker,
         );
@@ -1367,16 +1478,19 @@ impl App {
         // present thread on the PNG compression.
         for result in sdl::take_screenshot_results() {
             match result {
-                Ok(path) => streaming.show_toast(trf("Saved to {}", &[&path.display()])),
+                Ok(path) => streaming.show_toast(trf(
+                    "Saved to {}",
+                    &[&nightjar_desktop_config::shown_path(&path)],
+                )),
                 Err(error) => {
                     eprintln!("nightjar: screenshot failed: {error}");
                     streaming.show_toast(trf("Screenshot failed: {}", &[&error]));
                 }
             }
         }
-        if let Some((_, at)) = &streaming.toast {
+        if let Some((text, at)) = &streaming.toast {
             // The lost-network notice stays until a network returns.
-            if at.elapsed() > stream::TOAST_SHOWN && !streaming.network_lost {
+            if at.elapsed() > strings::notice_shown(text) && !streaming.network_lost {
                 streaming.toast = None;
                 streaming.needs_redraw = true;
             }
@@ -1386,14 +1500,20 @@ impl App {
         } else {
             streaming.sync_deck_imu(window, &mut self.pads);
         }
+        if deck_motion_off {
+            streaming.add_toast(tr(
+                "The Steam Deck’s motion sensor is off, so the PC gets no motion. In Steam’s controller layout for Nightjar, choose a gyro behavior other than None and assign it to an unused back button.",
+            ));
+        }
         let gui = &mut self.gui;
         // The input filter sends controller input while the present waits (direct_motion.rs).
         // While the built-in PC keyboard or Hold-Start radial wheel is active/pending, keep
         // controllers local so nothing leaks to the game.
         let radial_idle =
             self.overlay.radial_wheel.phase() == nightjar_policy::radial_wheel::Phase::Idle;
-        let lent_pads = (!self.overlay.pc_keyboard.visible && radial_idle)
-            .then(|| streaming.direct_motion.lend(std::mem::take(&mut self.pads)));
+        let lent_pads =
+            (!self.overlay.pc_keyboard.visible && radial_idle && self.pads.connected_count() != 0)
+                .then(|| streaming.direct_motion.lend(std::mem::take(&mut self.pads)));
         let local_pads = &mut self.pads;
         let shortcuts = &mut self.launcher.shortcuts;
         self.overlay.ui_zoom = self.launcher.settings.ui_zoom;
@@ -1445,6 +1565,7 @@ impl App {
                 || overlay.split_selector.is_some(),
             overlay.agent_banner_visible(),
         );
+        streaming.capture_wanted = screenshot || agent_capture;
         // Split screen: the other side draws into its half of this frame (`stream::split`).
         let mut split_other = split_views(self.split.as_mut(), streaming, renderer);
         // Its controllers leave from the input filter while this frame waits to present, as the
@@ -1482,14 +1603,7 @@ impl App {
                 );
             } else {
                 shortcuts_changed = draw_overlay(
-                    gui,
-                    window,
-                    renderer,
-                    s,
-                    overlay,
-                    local_pads,
-                    shortcuts,
-                    other,
+                    gui, window, renderer, s, overlay, local_pads, shortcuts, other,
                 );
             }
             gui.set_window_state(std::ptr::null_mut());
@@ -1603,25 +1717,27 @@ impl App {
         if shortcuts_changed && let Err(e) = self.store.save_shortcuts(&self.launcher.shortcuts) {
             streaming.show_toast(trf("Could not save shortcuts: {}", &[&e]));
         }
-        if std::mem::take(&mut self.overlay.osc_layout_dirty) {
+        let dirty = std::mem::take(&mut self.overlay.osc_layout_dirty);
+        if dirty || self.overlay.disk_io.has_pending_saves() {
             let pointer_dragging = self.gui.ctx.dragged_id().is_some();
-            self.overlay.disk_io.schedule_osc(
+            if dirty {
+                self.overlay.disk_io.schedule_osc(
+                    Instant::now(),
+                    !self.overlay.osc_editor.active,
+                    pointer_dragging,
+                );
+            }
+            self.overlay.disk_io.flush_ready(
                 Instant::now(),
-                !self.overlay.osc_editor.active,
                 pointer_dragging,
+                streaming.menu_visible,
+                self.overlay.osc_editor.active,
+                &self.launcher.settings,
+                &self.store,
+                streaming,
+                &self.waker,
             );
         }
-        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
-        self.overlay.disk_io.flush_ready(
-            Instant::now(),
-            pointer_dragging,
-            streaming.menu_visible,
-            self.overlay.osc_editor.active,
-            &self.launcher.settings,
-            &self.store,
-            streaming,
-            &self.waker,
-        );
         // No picture for 12 s after the start means the stream never came up.
         if streaming.facts.role != nightjar_core::http::AppRole::InputOnly
             && !streaming.has_picture()
@@ -1641,6 +1757,23 @@ impl App {
         if let Some(exit) = streaming.exit.take() {
             self.finish_stream_exit(exit);
         }
+    }
+
+    /// Whether to say now that Steam Input switched the Steam Deck's motion sensor off: once for
+    /// each PC, the first time a game there asks for motion and gets none (nightjar#351).
+    fn claim_deck_motion_notice(&mut self) -> bool {
+        let Some((streaming, _)) = self.streaming.as_ref() else {
+            return false;
+        };
+        let first = self.pads.take_deck_motion_off()
+            && self.hosts.get_mut(streaming.host_id).is_some_and(|host| {
+                host.record
+                    .claim_notice(nightjar_policy::hosts::NOTICE_DECK_MOTION_OFF)
+            });
+        if first {
+            self.save_hosts();
+        }
+        first
     }
 
     pub(crate) fn poll_mcp_bridge_idle(&mut self) {
@@ -1673,6 +1806,7 @@ impl App {
         let panic_kill = streaming.take_panic_kill_triggered();
         let pending_action = self.overlay.pending_agent_action.take();
         let human_epoch = streaming.human_input_epoch();
+        bridge.skip_settling_motion(human_epoch, streaming.human_press_epoch());
         let outcome = apply_mcp_bridge_controls(bridge, panic_kill, pending_action, human_epoch);
         for held in outcome.releases {
             streaming.release_agent_held(&held);
@@ -1825,7 +1959,8 @@ impl App {
                     reply,
                 } => match bridge.check_action_epoch(expected_epoch) {
                     Ok(()) => {
-                        streaming.spawn_agent_clipboard_set(text, move |res| {
+                        let allowed = bridge.action_check(expected_epoch);
+                        streaming.spawn_agent_clipboard_set(text, allowed, move |res| {
                             let resp = match res {
                                 Ok(()) => McpIpcResponse::ok(id, McpResult::Ack { detail: None }),
                                 Err((code, msg)) => McpIpcResponse::err(id, code, msg),
@@ -1893,6 +2028,7 @@ impl App {
         if self.take_pairing_url(event) {
             return;
         }
+        self.follow_steam_overlay();
         // Split screen: the selector takes what moves the inputs, and the other side's
         // controllers play there.
         if self.split_selector_event(event) || self.split_route_event(event) {
@@ -2060,13 +2196,7 @@ impl App {
         }
         if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
             self.gui.clear_touch_state();
-            self.stick_nav.clear();
-            self.trigger_nav.clear();
-            self.nav_repeat.clear();
-            self.cancel_sc26_stream_pointer_buttons();
-            if self.overlay.radial_wheel.dismiss(true) {
-                self.sync_radial_overlay_isolation();
-            }
+            self.drop_stream_pad_holds();
         }
         if kind == SDL_EVENT_MOUSE_MOTION {
             // Consume SDL motion echoes generated by our own SC26 `SDL_WarpMouseInWindow` calls
@@ -3079,6 +3209,18 @@ impl App {
         }
     }
 
+    /// What the controllers hold in Nightjar's own stream UI is let go: they went to another
+    /// window or a Steam overlay.
+    pub(super) fn drop_stream_pad_holds(&mut self) {
+        self.stick_nav.clear();
+        self.trigger_nav.clear();
+        self.nav_repeat.clear();
+        self.cancel_sc26_stream_pointer_buttons();
+        if self.overlay.radial_wheel.dismiss(true) {
+            self.sync_radial_overlay_isolation();
+        }
+    }
+
     /// Cancels any SC26 trackpad mouse button currently held in `self.gui` (for example on focus
     /// loss, overlay exit, controller removal / USB arbitration, or stream exit) without
     /// activating hovered egui buttons or forwarding anything to the remote stream (`nightjar#418`).
@@ -3112,9 +3254,7 @@ impl App {
         let Some((streaming, _)) = self.streaming.as_ref() else {
             return;
         };
-        // SAFETY: SDL window focus query on the main thread.
-        let focused = !self.window.is_null()
-            && unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        let focused = self.controllers_focused();
         let route_local = Sc26StreamPointerGate {
             sc26_route_local,
             away,
@@ -3365,11 +3505,6 @@ fn synth_sc26_stream_mouse_button(x: f32, y: f32, primary: bool, down: bool) -> 
     ev
 }
 
-/// Far off-screen egui point used to invalidate click eligibility (`has_moved_too_much_for_a_click`)
-/// before releasing forcibly cancelled SC26 pointer buttons so focus loss, overlay exit, or
-/// controller removal never activates a hovered button (including MCP Approve, `nightjar#418`).
-const SC26_CANCEL_POINTER_POS: egui::Pos2 = egui::Pos2::new(-1.0e5, -1.0e5);
-
 /// Inputs deciding whether drained SC26 trackpad pointer events may drive local in-stream menus
 /// (`nightjar#418`). Requires actual SDL window input focus — never `background_controllers`.
 #[derive(Clone, Copy, Debug)]
@@ -3417,41 +3552,12 @@ pub(crate) fn cancel_sc26_stream_pointer_buttons_in_gui(
     if !held.any_held() {
         return false;
     }
-    // Preserve the real pointer position only when an active drag (e.g. a slider) is already in
-    // progress so `drag_stopped` does not jump its value to the off-screen cancel coordinate;
-    // otherwise release off-screen so hover clears immediately on the same pass too.
-    let release_pos = if gui.ctx.dragged_id().is_some() {
-        gui.ctx
-            .input(|i| i.pointer.latest_pos())
-            .unwrap_or_else(|| {
-                let zoom = gui.ctx.zoom_factor().max(0.01);
-                let p = scale.point(held.last_pos.0, held.last_pos.1);
-                egui::Pos2::new(p.x / zoom, p.y / zoom)
-            })
-    } else {
-        SC26_CANCEL_POINTER_POS
-    };
-    gui.push(egui::Event::PointerMoved(SC26_CANCEL_POINTER_POS));
-    if held.primary {
-        gui.push(egui::Event::PointerButton {
-            pos: release_pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        held.primary = false;
-    }
-    if held.secondary {
-        gui.push(egui::Event::PointerButton {
-            pos: release_pos,
-            button: egui::PointerButton::Secondary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        held.secondary = false;
-    }
+    let p = scale.point(held.last_pos.0, held.last_pos.1);
+    let zoom = gui.ctx.zoom_factor().max(0.01);
+    gui.cancel_pointer_buttons([held.primary, held.secondary, false], Some(p / zoom));
+    held.primary = false;
+    held.secondary = false;
     held.held_pad_count = 0;
-    gui.pointer_gone();
     true
 }
 
@@ -3615,8 +3721,8 @@ fn apply_mcp_bridge_controls(
                 out.needs_redraw = true;
             }
             ui::stream_hud::AgentBannerAction::Approve => {
-                if let Err(e) = bridge.approve_session() {
-                    eprintln!("nightjar: MCP approve_session failed: {e}");
+                if let Err(e) = bridge.approve_shown_session() {
+                    eprintln!("nightjar: MCP approval failed: {e}");
                 }
                 out.needs_redraw = true;
             }
@@ -4170,6 +4276,21 @@ pub(crate) const KMS_GPU_OFF: &str = strings::en(
 pub(crate) const HDR_OFF_NOTE: &str =
     strings::en("HDR is off: gamescope offers no HDR output here, so this stream is in SDR.");
 
+/// Why an HDR stream straight to the display has no HDR output: `work` is what in its settings
+/// needs the GPU renderer (`kms_renderer_work`), `planes` whether it goes on video planes, which
+/// show HDR where the display takes it.
+pub(crate) fn kms_no_hdr(work: Option<&'static str>, planes: bool) -> String {
+    match work {
+        Some(work) => trf(
+            "{} needs the GPU renderer, which has no HDR output here.",
+            &[&tr(work)],
+        ),
+        None if planes => tr("HDR10 is not available on this display.").to_owned(),
+        None => tr("The GPU renderer has no HDR output here. Set Renderer to Automatic for HDR.")
+            .to_owned(),
+    }
+}
+
 /// Stream-start toast gated on `!hide_warnings` (`Settings::hide_connection_warnings`, on by
 /// default). Returns `None` when warnings/hints are hidden or nothing would be shown.
 pub(crate) fn stream_start_toast(
@@ -4221,6 +4342,24 @@ pub(crate) fn start_toast(
     }
 }
 
+/// [`pad_menu_hint`] in the names of a controller of `style`.
+fn styled_pad_menu_hint(
+    style: crate::glyphs::Style,
+    menu: crate::config::GamepadMenuCombo,
+    quit: crate::config::GamepadQuitCombo,
+) -> Option<String> {
+    // Start+Back as a PlayStation or Switch controller names them (Options+Share).
+    let start_back = (style != crate::glyphs::Style::Xbox)
+        .then(|| style.chord(&[style.start(), style.select()]));
+    pad_menu_hint(menu, quit, start_back, |combo| style.quit_combo(combo))
+}
+
+/// The stream hotkey that opens the controls, as it is bound.
+fn controls_key_hint() -> Option<String> {
+    shortcuts::chord_for(Scope::Stream, Action::StreamControls)
+        .map(|chord| trf("{} opens controls", &[&chord.text()]))
+}
+
 /// Under gamescope, where the controller is the input and Steam keeps the Guide button, the
 /// start toast names the chosen "Buttons to show/hide the Control Center" (`name`, as the controller
 /// names its buttons; `start_back`, Start+Back in the names of a controller that is no Xbox's);
@@ -4248,9 +4387,9 @@ fn controls_hint() -> String {
     use shortcuts::{Chord, chord_for};
     let keys = |action| chord_for(Scope::Stream, action).map(Chord::text);
     let parts = [
-        keys(Action::StreamControls).map(|k| trf("{} opens controls", &[&k])),
+        controls_key_hint(),
         keys(Action::Disconnect).map(|k| trf("{} disconnects", &[&k])),
-        keys(Action::Capture).map(|k| trf("{} releases input", &[&k])),
+        keys(Action::Capture).map(|k| trf("{} frees the mouse", &[&k])),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }

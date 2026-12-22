@@ -40,8 +40,9 @@ What it needs:
   it. Rubylight stamps each frame with the moment the game presented it; other hosts' stamps follow
   the game as closely as their capture does.
 
-With Variable refresh rate off, the matching choice is Frame pacing's **PC's frame times** (not the
-default), on Android and the desktop: it shows each frame on the refresh nearest its time on the PC. See
+With Variable refresh rate off, two choices that are not the default show each frame on the refresh
+nearest its time on the PC: on Windows and Linux the **Balanced** frame pacing, for a stream at the
+screen's own rate, and on Android the **Follow PC frame timing** release method. See
 [refresh rate and VRR](video-and-latency.md#refresh-rate-and-vrr).
 
 <a id="tear-free-vrr-on-windows"></a>
@@ -91,7 +92,7 @@ with tearing. How the wait is done depends on the system:
 ## How it works
 
 **On the PC.** For a VRR stream to a virtual display, Rubylight runs that display at 1000 Hz
-(unless its **Virtual display refresh** is Off), so each frame is captured the moment the game
+(unless its **Virtual display refresh rate** is Off), so each frame is captured the moment the game
 draws it rather than on the next refresh of a 120 Hz display. With automatic capture it uses
 Windows Graphics Capture and
 stamps each frame with the moment the game called present, which it reads from DXGI's event

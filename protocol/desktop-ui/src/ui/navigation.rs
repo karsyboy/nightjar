@@ -246,6 +246,24 @@ impl Launcher {
         }
     }
 
+    /// [`Self::focus_item`] for a button that stands in for ones that go away: a section's "Browse"
+    /// gives way to its browser, whose rows change with each folder. With the focus gone and last on
+    /// `from`, it comes here, rather than to the page's first item with the next press.
+    pub(super) fn focus_instead(&mut self, response: &Response, key: &str, from: &[&str]) {
+        if !matches!(self.input_source, crate::input_source::InputSource::None)
+            && matches!(self.dialog, Dialog::None)
+            && response.enabled()
+            && response.ctx.memory(|m| m.focused().is_none())
+            && self
+                .focused_key
+                .as_deref()
+                .is_some_and(|last| from.contains(&last))
+        {
+            self.restore_key = Some(key.to_owned());
+        }
+        self.focus_item(response, key, false);
+    }
+
     /// Scrolls an item into view, clear of the chrome content passes beneath.
     pub(super) fn reveal(&self, response: &Response) {
         let mut clear = response.clone();
@@ -277,7 +295,9 @@ impl Launcher {
             key,
             Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Enter
         ) && ctx.memory(|m| m.focused().is_none())
-            && !egui::Popup::is_any_open(ctx);
+            && !egui::Popup::is_any_open(ctx)
+            // Its keys act on the measurement itself, with nothing focused.
+            && self.screen != Screen::HdrCalibration;
         if !lost {
             return crate::gui::tap(key).to_vec();
         }
@@ -296,6 +316,27 @@ impl Launcher {
         self.focus_dialog = true;
     }
 
+    /// "Paste link" found no link: says so, over the address typed before if there was one.
+    pub fn no_link_pasted(&mut self, title: &str, reason: &str) {
+        let text = std::mem::take(&mut self.typed_address);
+        if text.trim().is_empty() {
+            self.message(title, reason);
+        } else {
+            self.ask(Dialog::AddHost {
+                text,
+                error: Some(reason.to_owned()),
+            });
+        }
+    }
+
+    /// The camera read no code Add PC can use: says why there, or in a message once it was closed.
+    pub fn no_code_scanned(&mut self, why: &str) {
+        match &mut self.dialog {
+            Dialog::AddHost { error, .. } => *error = Some(why.to_owned()),
+            _ => self.message(tr("Could not pair"), why),
+        }
+    }
+
     /// Opens `dialog` once the open one is closed: for an answer that arrives by itself, which must
     /// not take away what the player is reading or answering.
     pub fn ask_after(&mut self, dialog: Dialog) {
@@ -304,6 +345,38 @@ impl Launcher {
         } else {
             self.queued.push_back(dialog);
         }
+    }
+
+    /// Asks once whether to move to Balanced where nothing says that Lowest latency was chosen
+    /// (`Settings::balanced_pacing_notice`) and the answer changes something, once no other dialog
+    /// is open or waits. The flag stays until an answer, so a question that another dialog replaced
+    /// or a quit left open comes back. Returns whether it opened.
+    pub fn ask_balanced_pacing(&mut self) -> bool {
+        use crate::config::FramePacing;
+        // VRR is on by default and replaces the pacing where the display has it, which only a
+        // stream finds out.
+        let applies = self.settings.vsync
+            && (!self.settings.vrr || !self.tearing_supported || self.lowest_latency_paced);
+        let ask = self.settings.balanced_pacing_notice
+            && self.settings.frame_pacing == FramePacing::Latency
+            && applies
+            && !self.tv
+            && matches!(self.dialog, Dialog::None)
+            && self.queued.is_empty()
+            && matches!(self.screen, Screen::Home | Screen::Hosts);
+        if ask {
+            self.ask(Dialog::BalancedPacing);
+        }
+        ask
+    }
+
+    /// Either answer ends the question for good.
+    pub(super) fn answer_balanced_pacing(&mut self, balanced: bool, commands: &mut Vec<Command>) {
+        if balanced {
+            self.settings.frame_pacing = crate::config::FramePacing::Balanced;
+        }
+        self.settings.balanced_pacing_notice = false;
+        commands.push(Command::SaveSettings);
     }
 
     /// The "Now playing on ..." that is open or waits, if any.
@@ -393,13 +466,17 @@ impl Launcher {
     }
 
     /// A message that arrives by itself, from a worker or a timer: shown at once over nothing, a
-    /// running network test or a failed start's card, else once the dialog the player is reading
+    /// running network test or a failed start's card, else (the card of a stream that ended says
+    /// why only once) when the dialog the player is reading
     /// or answering is closed (a PIN, a typed name, the replace prompt).
     pub fn notify(&mut self, title: impl Into<String>, body: impl Into<String>) {
         match self.dialog {
-            Dialog::None | Dialog::NetworkTest { .. } | Dialog::ConnectFailed { .. } => {
-                self.message(title, body)
-            }
+            Dialog::None
+            | Dialog::NetworkTest { .. }
+            | Dialog::ConnectFailed {
+                failure: Failure::Start,
+                ..
+            } => self.message(title, body),
             _ => self.queued.push_back(Dialog::Message {
                 title: title.into(),
                 body: body.into(),
@@ -409,11 +486,14 @@ impl Launcher {
 
     /// Whether a link from the system can be shown now, in front of nothing the user is doing.
     pub fn can_open_link(&self) -> bool {
-        matches!(self.dialog, Dialog::None)
-            && !self
-                .pin
-                .as_ref()
-                .is_some_and(crate::pin_ui::PinLock::app_locked)
+        matches!(self.dialog, Dialog::None) && !self.locked()
+    }
+
+    /// Whether the PIN screen stands in front of the whole app.
+    pub fn locked(&self) -> bool {
+        self.pin
+            .as_ref()
+            .is_some_and(crate::pin_ui::PinLock::app_locked)
     }
 
     /// Asks about a link from the system, or refuses it. The link is not shown back: it holds a
@@ -438,11 +518,11 @@ impl Launcher {
     }
 
     pub(super) fn draw_toast(&mut self, ctx: &egui::Context) {
-        const SHOWN: std::time::Duration = std::time::Duration::from_secs(4);
         let Some((notice, at)) = &self.toast else {
             return;
         };
-        let Some(left) = SHOWN.checked_sub(at.elapsed()) else {
+        let shown = crate::strings::notice_shown(tr(notice));
+        let Some(left) = shown.checked_sub(at.elapsed()) else {
             self.toast = None;
             ctx.request_repaint();
             return;
@@ -564,10 +644,15 @@ impl Launcher {
             },
             Dialog::NetworkTest { .. } => {
                 commands.push(Command::CancelNetworkTest);
-                self.dialog = Dialog::None;
+                self.close_dialog();
             }
             Dialog::Pairing { .. } => {
                 commands.push(Command::CancelPair);
+                self.close_dialog();
+            }
+            // Escape or B keeps what was set, as the button does.
+            Dialog::BalancedPacing => {
+                self.answer_balanced_pacing(false, commands);
                 self.close_dialog();
             }
             _ => self.close_dialog(),

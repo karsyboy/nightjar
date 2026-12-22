@@ -23,7 +23,7 @@ The tables below have no macOS or iOS column. The Mac client shares the desktop 
 | --- | --- | --- | --- | --- |
 | Discovery, manual addresses, IPv6, Wake-on-LAN | Yes | Yes | Yes | |
 | When Nightjar opens: PCs, last game or a chosen game, with countdown and guard | Yes | Yes | Yes | The decision is shared (`nightjar-policy`'s `open_play`). |
-| Start Nightjar when I sign in | No | Yes | Yes | Run value on Windows; XDG autostart on Linux (a removed package leaves the per-user entry, which `TryExec` makes the desktop skip), the Background portal in a Flatpak. A start at sign-in waits up to a minute for the network. Android has no sign-in start. |
+| Start Nightjar when I sign in | No | Yes | Yes | Run value on Windows; a launch agent on a Mac; XDG autostart on Linux (a removed package leaves the per-user entry, which `TryExec` makes the desktop skip), the Background portal in a Flatpak. A start at sign-in waits up to a minute for the network. Android has no sign-in start. |
 | "Continue" with the last game on the app icon's long press | Yes | No | No | An Android launcher feature. |
 | PIN and one-time PIN pairing | Yes | Yes | Yes | |
 | Approve a new device from a paired one | Yes | Yes | Yes | On a Rubylight host, for a device with Approve new devices or Host control. Home shows who waits; Pair another device is always in the PC's options, dimmed with the reason without the permission. |
@@ -38,8 +38,8 @@ The tables below have no macOS or iOS column. The Mac client shares the desktop 
 | Confirmation before a running game closes | Yes | Yes | Yes | |
 | Launch curtain: the game's cover over the stream while it starts | Yes | Yes | Yes | With a PC that offers it. Android keeps its connecting screen up; the desktop draws the cover over the stream. |
 | Quick Suspend: Suspend game and Resume game | Yes | Yes | Yes | On the Control Center's **Controls & PC** tab, with a PC that has Quick Suspend on. |
-| Instant Replay: save a clip, record | Yes | Yes | Yes | On the Control Center's **Quick** tab, with a PC that offers Stream DVR. |
-| Wake a sleeping PC from away through a wake relay | Yes | Yes | Yes | Both Android and desktop (Windows, Linux, macOS) can wake an offline PC from away through an enrolled relay with live status, Cancel and Retry. Desktop can also act as the LAN wake relay through **Settings → Streaming → Act as a LAN wake relay** (pausing automatically while streaming) or `nightjar wake-relay`. |
+| Instant Replay: save a clip, record | Yes | Yes | Yes | On the Control Center's **Quick** tab, with a Rubylight PC that has **Instant replay & clips** on. |
+| Wake a sleeping PC from away through a wake relay | Yes | Yes | Yes | Both Android and desktop (Windows, Linux, macOS) can wake an offline PC from away through an enrolled relay with live status, Cancel and Retry. Desktop can also act as the LAN wake relay through **Settings → Streaming → Remote wake relay** (pausing automatically while streaming) or `nightjar wake-relay`. |
 | Continue here: move the running game's stream between devices | Yes | Yes | Yes | Hosts with `session.continue_here`, for a device with View and Launch |
 | Join co-op | Yes | Yes | Yes | |
 | Microphone only | Yes | Yes | Yes | A session that sends only this device's microphone, on hosts that offer it, for a device with Launch. |
@@ -77,7 +77,7 @@ The tables below have no macOS or iOS column. The Mac client shares the desktop 
 | HDR10+ | Yes | No | No | |
 | HLG | Yes | Yes | Yes | The desktop draws HLG through the BT.2100 inverse OETF and OOTF for the display's peak; on Linux for hardware-decoded pictures. |
 | Dolby Vision | Yes | Yes | No | Profiles 8.1 (HEVC) and 10.1 (AV1). Windows draws them on the HDR10 base layer, with the tone map's peak from the Dolby Vision metadata. |
-| Less color banding (10-bit SDR) | Yes | Yes | Yes | Offered only when this device's decoder outputs 10-bit pictures. |
+| 10-bit SDR color | Yes | Yes | Yes | Offered only when this device's decoder outputs 10-bit pictures. |
 | Sharper colored text (YUV 4:4:4) | Yes | Yes | Yes | See [Sharper colored text](#sharper-colored-text-yuv-444). |
 | PyroWave | Yes | Yes | Yes | Decoding, the bandwidth test, pace calibration and PyroWave's own automatic bitrate (`nightjar-policy`). When the decoder falls behind, the desktop skips to the newest frame. |
 | Decode PyroWave on a compute queue (setting) | N/A | Yes | Yes | Off by default. Android's renderer has no separate compute queue ([PyroWave decoding](pyrowave-decode.md)). |
@@ -92,8 +92,8 @@ The tables below have no macOS or iOS column. The Mac client shares the desktop 
 | Dual screen mode | Yes | Yes | Yes | Off by default. A second stream of the same game on a second screen (the desktop: full screen on another monitor), with sound, controllers and the microphone on the first. Needs a host with `SecondScreenVersion` (Rubylight 3.11). |
 | Ready the decoder for folding | Yes | N/A | N/A | Foldables: a fold or turn needs no decoder restart. Off by default. |
 | Variable refresh rate | Yes | Yes | Yes | See [Variable refresh rate](#variable-refresh-rate). |
-| Frame pacing modes | Yes | Yes | Yes | One row on the main page: Lowest latency, Balanced, Balanced keeping every frame, Balanced with FPS limit, Smoothest video and PC's frame times (the desktop offers it with V-Sync on a fixed-refresh screen). |
-| Take back display queue delay | Yes | N/A | N/A | Lowest latency and Balanced, under **Advanced → More**. Desktop has no compositor display queue to watch. |
+| Frame pacing modes | Yes | Yes | Yes | One row on the main page: Lowest latency, Balanced, Balanced with FPS limit and Smoothest video. At the screen's own frame rate Balanced gives each frame a refresh of its own: by its time on the PC on Windows and Linux, in turn under KMS, the next free refresh on Android. macOS shows the newest frame at each refresh. |
+| Take back display queue delay | Yes | N/A | N/A | Automatic with Lowest latency and Balanced. Desktop has no compositor display queue to watch. |
 | Lower refresh rate | Yes | N/A | N/A | Off, On, or On and matched to the game. |
 | Keep TV video smooth (setting + auto `CompositorWatch`) | Yes | N/A | N/A | Off by default on Android TV and other devices: `CompositorWatch` automatically detects dead `OnFrameRendered` callbacks or sustained post-handoff display judder with steady decoder output and enables an invisible `1×1` transparent child `SurfaceControl` (`SurfaceView`, API 29+, ticked every `1000 ms` off the UI thread), escalating immediately to the 1 dp opaque corner heartbeat when stalls persist. Under **Advanced → More**, **Keep TV video smooth** forces the heartbeat on from stream start for TVs that freeze or restart right away. Android TV compositor behaviour only; desktop has no counterpart. |
 | Phase-lock frame timing | Yes | Yes | Partial | Windows uses DXGI DirectFlip / waitable swapchains; Linux uses X11 (EGL/GLX sync control), Wayland (`wp_presentation` + DMA-BUF explicit syncobj), KMS, and DRM vblank (including the GPU/Vulkan renderer); macOS 14+ uses `CADisplayLink` vblank latch timing. |
@@ -107,7 +107,7 @@ Both clients have one setting, **Sharper colored text** (Off or Automatic), deci
 
 - **Windows.** GPUs whose decoder supports HEVC 4:4:4 (8- and 10-bit; NVIDIA and Intel, as AYUV, Y410 and Y416 surfaces) decode it in hardware, drawn by the plane shader. AMD decoders have no 4:4:4.
 - **Linux.** Packed full chroma from VA-API and Vulkan video is rebuilt on the GPU. On the GPU renderer, Intel's VA-API decodes true 4:4:4 in hardware, and NVDEC's 10-bit 4:4:4 is drawn by the plane shader.
-- **With Less color banding.** With **Sharper colored text** on **Automatic** and **Less color banding** on, a PC that encodes HEVC 4:4:4 10-bit streams both at once where the decoder check passes it; otherwise the PC provides either 4:4:4 or 10-bit SDR, not both. When HDR takes priority over YUV 4:4:4, the notice says so.
+- **With 10-bit SDR color.** With **Sharper colored text** on **Automatic** and **10-bit SDR color** on, a PC that encodes HEVC 4:4:4 10-bit streams both at once where the decoder check passes it; otherwise the PC provides either 4:4:4 or 10-bit SDR, not both. When HDR takes priority over YUV 4:4:4, the notice says so.
 - **Android** asks only for 8-bit 4:4:4: its media API lists no 10-bit 4:4:4 profile.
 
 ### Variable refresh rate
@@ -143,11 +143,12 @@ Android needs no scan-line check: SurfaceFlinger never flips mid-scan.
 | --- | --- | --- | --- | --- |
 | Stereo, 5.1, 7.1 and loss concealment | Yes | Yes | Yes | |
 | 7.1.4 (12 channels) | Yes | Yes | No | Offered when the output has 12 channels and the PC reports 7.1.4. Windows plays it through WASAPI; SDL, used on Linux, opens at most 8 channels. |
-| Audio passthrough | Yes | Partial | Partial | Android: PCM, Dolby Digital and Dolby Digital Plus. Desktop: PCM. |
+| Audio passthrough | Yes | Partial | Partial | Android offers Automatic, Dolby Digital only or Dolby Digital Plus only. Automatic also supports PCM. Desktop supports PCM. |
 | Couch Party Audio (`0x554C`) | Yes | Yes | Yes | Game/voice balance, voice ducking (Off, Subtle -6 dB, Clear -12 dB), per-guest volume/mute/stereo pan, and PC speaker mirroring for the session owner on the Control Center's **Audio** tab (Rubylight 7.0+). |
 | Per-game "Play audio on the PC too" | Yes | Yes | Yes | Per-PC, per-profile and per-game audio routing override without changing the global setting. |
 | Microphone | Yes | Yes | Yes | |
 | Echo cancellation | Yes | Yes | Yes | **Automatic**, **On** or **Off**. Automatic turns it off with headphones. Windows uses its Voice Capture DSP, but a chosen microphone device bypasses it (with a notice); Linux needs the PipeWire or PulseAudio echo-cancel module; macOS records the default microphone without echo cancellation (with a notice). |
+| Pause sound and microphone during a call | Yes | N/A | N/A | A phone call always pauses both. **During calls** keeps them on for calls in other apps, and **Keep playing** does so for one call. Desktop systems have no call state. |
 | Microphone gain | Yes | Yes | Yes | |
 | Noise suppression, automatic gain, microphone button | Yes | No | No | |
 | The PC's night mode and headphone surround | Yes | Yes | Yes | On the Control Center's **Audio** tab, on hosts that offer them. |
@@ -170,6 +171,7 @@ Android needs no scan-line check: SurfaceFlinger never flips mid-scan.
 | Touch modes (trackpad, direct, multi-touch, local cursor) | Yes | Partial | Partial | The desktop sends native touch only. Its touch defaults intentionally differ from Android's: three-finger tap opens Control Center and four-finger tap the keyboard, and pinch-to-zoom is on (Android defaults to keyboard, none and off). |
 | Zero-latency host cursor shapes & position sync (`0x5540`/`0x5542`) | Yes | Yes | Yes | Draws the host's own cursor locally at your display's refresh rate in Android Local cursor and desktop Desktop pointer and **Captured** mouse mode (synced host cursor sprite overlay). |
 | Frame Warp 2 (3D rotational homography & crosshair lock) | Yes | Yes | Yes | 3D perspective turn, scanout-lead prediction, joint stick+gyro learning, central crosshair lock and HDR-safe edge fades. Android: Vulkan, or OpenGL ES without upscaling, and PyroWave's own renderer with its upscaling and HDR; not with Full chroma. Desktop: every presenter, macOS through Metal; with beam racing one shift per frame. |
+| Smooth over lost frames (motion cover, `0x5559`) | Yes | Yes | Yes | The last whole frame moves on with the camera while the next ones are missing. Drawn by every path that draws Frame Warp, with it or alone. |
 | Keyboard, mouse and pen | Yes | Yes | Yes | The desktop also sends pen rotation. |
 | Send system keys: In full screen | Yes | Yes | Yes | With **Send system keys** on **In full screen**, Alt+Tab, the Windows key and similar stay with this device while the stream is in a window (Android: split screen or a window). |
 | On-screen PC keyboard | Yes | N/A | N/A | |
@@ -196,6 +198,7 @@ Each sharing feature appears only when the host reports it and allows it for thi
 | Feature | Android | Windows | Linux | Notes |
 | --- | --- | --- | --- | --- |
 | Performance overlay: Compact, Statistics, Debug, host CPU and GPU, the PC's video encoder load | Yes | Yes | Yes | The desktop also shows the host's pipeline frame rates. |
+| This device's battery draw, time left and heat in the statistics; a message when heat slows it down | Yes | Yes | Yes | Windows reports no heat. iPhone and iPad report charge and heat, no watts. [Details](video-and-latency.md#battery-and-heat-of-this-device) |
 | Input latency test, decoder benchmark, timing CSV | Yes | Yes | Yes | The desktop has the latency benchmark page (input latency test and decoder benchmark) and exports statistics and the timing CSV. |
 
 ## Verification on our hardware

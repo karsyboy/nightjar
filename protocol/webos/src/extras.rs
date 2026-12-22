@@ -1,18 +1,23 @@
 //! The host's stream extras the Control Center offers on the TV, kept as the desktop keeps them
 //! (`desktop-media/src/stream/quick_suspend.rs`, `dvr.rs`): Quick Suspend pauses the game on the
 //! PC (control message 0x554B), Instant Replay saves the PC's last moments or records
-//! (0x554A). Each is offered only when the stream announced its message. Also the PC's night
-//! mode and headphone surround switches.
+//! (0x554A), and the stream's bitrate changes (0x553C). Each is offered only when the stream
+//! announced its message. Also the PC's night mode and headphone surround switches.
+
+use std::time::{Duration, Instant};
 
 use nightjar_core::http::HostClient;
 use nightjar_core::http::native_api::audio::{Audio, AudioWrite, HEADPHONE_SURROUND, NIGHT_MODE, reason};
 use nightjar_core::http::native_api::radeon::{Change, ControlState, Value};
+use nightjar_desktop_config::clips;
+use nightjar_desktop_config::strings::{tr, trf};
 use nightjar_policy::quick_suspend as policy;
 use rubylight_protocol::quick_suspend::{
     ClientRequest, HostState as SuspendReport, Op as SuspendOp, State as Suspend,
 };
+use rubylight_protocol::rate_change::{RateChangeRequest, RateChangeResult, Status};
 use rubylight_protocol::stream_dvr::{
-    ClipResult, HostState as ReplayReport, Op as ReplayOp, Outcome, Request as ReplayRequest,
+    ClipResult, HostState as ReplayReport, Op as ReplayOp, Request as ReplayRequest,
     State as Replay,
 };
 
@@ -65,16 +70,16 @@ impl QuickSuspend {
     pub fn answered(&mut self, report: SuspendReport) -> Option<&'static str> {
         if report.state == Suspend::Refused {
             let ours = report.request_id != 0 && report.request_id == self.last_id;
-            return ours.then(|| policy::refusal(report.reason.as_str()).en);
+            return ours.then(|| tr(policy::refusal(report.reason.as_str()).en));
         }
         let was_paused = self
             .state
             .is_some_and(|s| policy::paused(suspend_name(s)));
         self.state = Some(report.state);
         if policy::paused(suspend_name(report.state)) && !was_paused {
-            return Some(policy::PAUSED.en);
+            return Some(tr(policy::PAUSED.en));
         }
-        (was_paused && report.state == Suspend::Ready).then_some(policy::RESUMED.en)
+        (was_paused && report.state == Suspend::Ready).then(|| tr(policy::RESUMED.en))
     }
 }
 
@@ -83,11 +88,16 @@ pub struct InstantReplay {
     pub offered: bool,
     state: Option<Replay>,
     last_id: u32,
+    /// The request that stops the recording: its clip is the recording.
+    stop_id: Option<u32>,
 }
 
 impl InstantReplay {
     pub fn request(&mut self, op: ReplayOp) -> ReplayRequest {
         self.last_id = self.last_id.wrapping_add(1).max(1);
+        if op == ReplayOp::StopRecord {
+            self.stop_id = Some(self.last_id);
+        }
         // 0: the clip length the host is set to.
         ReplayRequest {
             request_id: self.last_id,
@@ -111,14 +121,90 @@ impl InstantReplay {
     }
 
     pub fn clip(&self, clip: &ClipResult) -> String {
-        match clip.outcome {
-            Outcome::Saved if clip.duration_secs > 0 => {
-                format!("Clip saved on the PC ({} s).", clip.duration_secs)
-            }
-            Outcome::Saved => "Clip saved on the PC.".to_owned(),
-            Outcome::Refused => "The PC didn’t save the clip.".to_owned(),
-            Outcome::Failed => "Saving the clip failed on the PC.".to_owned(),
+        clips::result_text(clip, self.stop_id == Some(clip.request_id))
+    }
+}
+
+/// A bitrate change the PC has not answered in this long is given up on.
+const RATE_ANSWER: Duration = Duration::from_secs(5);
+
+/// Bitrate changes over the control stream, kept as the desktop keeps them
+/// (`desktop-media/src/stream/rate_change.rs`). The PC counts such a bitrate as it counts a
+/// start's. One sent over HTTP is its encoder's own, without error correction and sound: a
+/// reconnect, or the next stream, started at that number looks worse.
+#[derive(Default)]
+pub struct Rates {
+    pub offered: bool,
+    last_serial: u32,
+    /// The question for the stream's bitrate as the PC counts it.
+    query: Option<u32>,
+    /// The change on its way, and when it went out.
+    change: Option<(u32, Instant)>,
+    counts_as_start: bool,
+}
+
+impl Rates {
+    fn serial(&mut self) -> u32 {
+        self.last_serial = self.last_serial.wrapping_add(1).max(1);
+        self.last_serial
+    }
+
+    /// Asks, at the stream's start, what the PC counts its bitrate as; it changes nothing.
+    pub fn query(&mut self) -> RateChangeRequest {
+        let serial = self.serial();
+        self.query = Some(serial);
+        RateChangeRequest::query(serial)
+    }
+
+    pub fn change(&mut self, kbps: u32, now: Instant) -> RateChangeRequest {
+        let serial = self.serial();
+        self.change = Some((serial, now));
+        RateChangeRequest {
+            serial,
+            bitrate_kbps: kbps,
+            fps_millihz: 0,
         }
+    }
+
+    /// Takes the PC's answer: for a change, the bitrate the stream runs at now or why it kept its
+    /// own. `started_kbps` is the bitrate the stream was started with.
+    pub fn answered(
+        &mut self,
+        result: &RateChangeResult,
+        started_kbps: u32,
+    ) -> Option<Result<u32, String>> {
+        if self.query == Some(result.serial) {
+            self.query = None;
+            self.counts_as_start = result.counts_as_start(started_kbps);
+            return None;
+        }
+        self.change.filter(|(serial, _)| *serial == result.serial)?;
+        self.change = None;
+        Some(match result.bitrate.status {
+            Status::Applied | Status::Clamped => Ok(result.bitrate_kbps),
+            Status::Unchanged | Status::Refused => Err(tr("the PC gave no reason").to_owned()),
+        })
+    }
+
+    /// Gives up on a change the PC did not answer in [`RATE_ANSWER`]: true once.
+    pub fn unanswered(&mut self, now: Instant) -> bool {
+        let late = self
+            .change
+            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= RATE_ANSWER);
+        if late {
+            self.change = None;
+        }
+        late
+    }
+
+    /// The change could not go out.
+    pub fn unsent(&mut self) {
+        self.change = None;
+    }
+
+    /// A bitrate set in this stream gives the next start the same picture, so it may be kept.
+    pub fn counts_as_start(&self) -> bool {
+        self.counts_as_start
     }
 }
 
@@ -155,7 +241,7 @@ pub struct Switch {
 }
 
 pub fn audio_label(id: &str) -> &'static str {
-    if id == NIGHT_MODE { "Night mode" } else { "Headphone surround" }
+    if id == NIGHT_MODE { tr("Night mode") } else { tr("Headphone surround") }
 }
 
 /// The switches the PC offers, read once per stream, and their state now.
@@ -197,7 +283,7 @@ pub fn write_host_audio(client: &HostClient, id: &str, on: bool) -> AudioAnswer 
             value: Value::Bool(on),
         }],
     };
-    AudioAnswer::Changed(client.write_audio(&write).map_err(|e| e.to_string()))
+    AudioAnswer::Changed(client.write_audio(&write).map_err(|e| crate::power::native_error(&e)))
 }
 
 impl HostAudio {
@@ -226,7 +312,7 @@ impl HostAudio {
                     enabled: setting.state == ControlState::Configurable && !self.busy,
                     note: match setting.reason.as_deref() {
                         None => None,
-                        Some(reason::NEXT_STREAM) => Some("Applies next stream".to_owned()),
+                        Some(reason::NEXT_STREAM) => Some(tr("Applies next stream").to_owned()),
                         Some(_) => setting.message.clone(),
                     },
                 })
@@ -236,7 +322,7 @@ impl HostAudio {
 
     /// The line the menu shows when the PC offers switches but their state couldn't be read.
     pub fn problem(&self) -> Option<&'static str> {
-        self.unread.then_some("The PC’s audio settings could not be read")
+        self.unread.then(|| tr("The PC’s audio settings could not be read"))
     }
 
     pub fn shown(&self) -> bool {
@@ -265,9 +351,62 @@ impl HostAudio {
             }
             AudioAnswer::Changed(Ok(audio)) => self.audio = Some(audio),
             AudioAnswer::Changed(Err(error)) => {
-                return Err(format!("Could not change the PC’s audio: {error}"));
+                return Err(trf("Could not change the PC’s audio: {}", &[&error]));
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rubylight_protocol::rate_change::{Outcome, Reason};
+
+    fn answer(request: &RateChangeRequest, kbps: u32, bitrate: Outcome) -> RateChangeResult {
+        RateChangeResult {
+            serial: request.serial,
+            bitrate_kbps: kbps,
+            fps_millihz: 60_000,
+            bitrate,
+            fps: Outcome::UNCHANGED,
+        }
+    }
+
+    #[test]
+    fn a_bitrate_is_kept_only_where_the_pc_counts_it_as_a_starts() {
+        for (counted, kept) in [(20_000, true), (14_988, false)] {
+            let mut rates = Rates::default();
+            let query = rates.query();
+            assert!(query.is_query() && !rates.counts_as_start());
+            let said = rates.answered(&answer(&query, counted, Outcome::UNCHANGED), 20_000);
+            assert_eq!(said, None, "it changed nothing");
+            assert_eq!(rates.counts_as_start(), kept, "{counted}");
+        }
+    }
+
+    #[test]
+    fn a_change_is_answered_once_or_given_up_on() {
+        let now = Instant::now();
+        let mut rates = Rates::default();
+        let query = rates.query();
+        let change = rates.change(30_000, now);
+        assert_eq!((change.bitrate_kbps, change.fps_millihz), (30_000, 0));
+        assert_ne!(change.serial, query.serial);
+        let limited = answer(&change, 25_000, Outcome::clamped(Reason::HostLimit));
+        assert_eq!(rates.answered(&limited, 20_000), Some(Ok(25_000)));
+        assert_eq!(rates.answered(&limited, 20_000), None);
+        assert!(!rates.unanswered(now + RATE_ANSWER));
+
+        let change = rates.change(30_000, now);
+        let refused = answer(&change, 20_000, Outcome::refused(Reason::Other));
+        assert!(rates.answered(&refused, 20_000).unwrap().is_err());
+
+        let change = rates.change(30_000, now);
+        assert!(!rates.unanswered(now));
+        assert!(rates.unanswered(now + RATE_ANSWER));
+        assert!(!rates.unanswered(now + RATE_ANSWER));
+        let late = answer(&change, 30_000, Outcome::APPLIED);
+        assert_eq!(rates.answered(&late, 20_000), None);
     }
 }

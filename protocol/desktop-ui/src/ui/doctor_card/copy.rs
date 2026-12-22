@@ -9,7 +9,7 @@ use nightjar_policy::doctor_v2::{
     ActiveUpscaler, Advice, Diagnosis, HostStageName, KeyNumber, RecommendedUpscaler, Remedy,
     RootCause, Stage, UpscaleBlocker, UpscalerVerdict,
 };
-use rubylight_native_api::doctor::DoctorSnapshot;
+use rubylight_native_api::doctor::{DoctorSnapshot, HostProblem};
 
 use crate::strings::{Lang, current, tr, trf};
 
@@ -58,6 +58,7 @@ pub fn mbps(kbps: u32) -> String {
 pub fn title(diagnosis: &Diagnosis) -> &'static str {
     match (diagnosis.cause, diagnosis.stage) {
         (RootCause::Gathering, _) => tr("Gathering a few seconds of video…"),
+        (RootCause::Frozen, _) => tr("The picture stands still"),
         (RootCause::Healthy, _) | (_, Stage::None) => tr("Your stream is running smoothly"),
         (_, Stage::Network) => tr("Wi-Fi or network"),
         (_, Stage::HostEncode) => tr("The PC’s encoder"),
@@ -73,6 +74,9 @@ pub fn explanation(diagnosis: &Diagnosis) -> &'static str {
         RootCause::Gathering => {
             tr("Play for a few seconds with this menu closed, then come back just after a stutter.")
         }
+        RootCause::Frozen => tr(
+            "No new picture is being shown. If it doesn’t move again within half a minute, reconnect. If this happens often, connect the PC by cable and check that neither the PC nor this device is overloaded.",
+        ),
         RootCause::Healthy => tr(
             "Nothing repeated in the last 30 seconds. A single short spike can still cause a stutter now and then.",
         ),
@@ -102,6 +106,7 @@ pub fn key_line(key: &KeyNumber) -> Option<String> {
     let ms = |value: f32| decimal(value, 1);
     Some(match *key {
         KeyNumber::None => return None,
+        KeyNumber::NoPicture { seconds } => trf("No new picture for {} s", &[&seconds]),
         KeyNumber::LossPercent { percent } => {
             if !percent.is_finite() || percent < 0.0 {
                 return None;
@@ -202,11 +207,49 @@ pub fn remedy(remedy: &Remedy) -> String {
             "Lower resolution to {}×{} (this stream)",
             &[&width, &height],
         ),
-        Remedy::FallbackToHevc => tr("Fallback to HEVC (next stream)").to_owned(),
-        Remedy::RetryHardwareDecode => tr("Retry hardware decode (next stream)").to_owned(),
-        Remedy::ResetVirtualDisplay => tr("Reset virtual display").to_owned(),
-        Remedy::RetryConnection => tr("Retry connection").to_owned(),
     }
+}
+
+/// What the PC says is wrong with the stream right now, and what to do about it; None for a
+/// problem this version does not know.
+pub fn problem(problem: HostProblem) -> Option<&'static str> {
+    Some(match problem {
+        HostProblem::PictureStopped => tr(
+            "The picture stopped on the PC, and the PC is starting it again. If it stays still for half a minute, reconnect.",
+        ),
+        HostProblem::DisplayLost => tr(
+            "The screen this stream shows disappeared on the PC. The PC waits for it to come back. If it doesn’t, reconnect.",
+        ),
+        HostProblem::WindowLost => tr(
+            "The game window this stream shows disappeared on the PC. The PC waits for it to come back. If it doesn’t, start the game again on the PC and reconnect.",
+        ),
+        HostProblem::SoundStopped => tr("The PC stopped sending sound. Reconnect to get it back."),
+        HostProblem::SoundUnavailable => tr(
+            "The PC can’t pick up its sound right now, so the stream is silent. It keeps trying. If the sound stays away, check the sound output on the PC and reconnect.",
+        ),
+        HostProblem::AppSoundMissing => tr(
+            "The PC is set to send only one app’s sound and can’t pick it up right now, so the stream is silent. It keeps trying. If the sound stays away, open the streaming app’s console on the PC, set “Audio source” to “System audio” and reconnect.",
+        ),
+        HostProblem::SoundNotConnected => tr(
+            "This device’s sound connection didn’t reach the PC. Reconnect. If it stays silent, a firewall or VPN may be blocking it.",
+        ),
+        HostProblem::ControllerDriver => tr(
+            "The PC’s virtual controller driver isn’t working, so games can’t see your controller. Reconnect. If that doesn’t help, run the setup of the streaming app on the PC again and select the gamepad driver.",
+        ),
+        HostProblem::InputNotReady => tr(
+            "The PC isn’t ready for all of your controls yet. If that doesn’t change in a few seconds, reconnect.",
+        ),
+        HostProblem::InputBlocked => tr(
+            "Windows on the PC refused some of your input. This can happen while the PC is locked or asks for permission. If so, sign in or answer the question on the PC.",
+        ),
+        HostProblem::InputNotAllowed => tr(
+            "The PC ignores some of this device’s input because its permissions don’t allow it. On the PC, open the streaming app’s console, select this device under “Devices” and allow the keyboard, mouse or controllers. Then reconnect.",
+        ),
+        HostProblem::GamesOnMonitor => tr(
+            "Games open on the PC’s own monitor instead of in this stream. On the PC, open the streaming app’s console, select this device under “Devices” and set “Monitor layout while streaming” to “Exclusive”. Then reconnect.",
+        ),
+        HostProblem::Unknown => return None,
+    })
 }
 
 /// A stall rhythm: seconds below 90 s, else minutes to the half minute.

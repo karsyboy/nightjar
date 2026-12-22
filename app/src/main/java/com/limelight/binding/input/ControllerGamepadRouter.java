@@ -3,9 +3,11 @@ package com.limelight.binding.input;
 import android.os.Build;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.widget.Toast;
 
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.input.MouseButtonPacket;
@@ -164,7 +166,8 @@ final class ControllerGamepadRouter {
             // Unknown devices use the default context, or the built-in pad's with the on-screen controls on controller 1
             return handler.slots.handheldContext();
         }
-        else if (event.getDevice() == null) {
+        InputDevice device = event.getDevice();
+        if (device == null) {
             // During device removal, sometimes we can get events after the
             // input device has been destroyed. In this case we'll see a
             // != 0 device ID but no device attached.
@@ -178,8 +181,21 @@ final class ControllerGamepadRouter {
             }
         }
 
-        // Return or atomically register one context per device ID so launch prep and input never claim two slots.
-        return handler.slots.getOrCreateInputDeviceContext(event.getDeviceId(), event.getDevice());
+        // Only a physical gamepad press confirms a remote-like device. In particular a
+        // hat motion or an orphaned key release must not create a context and reserve a slot.
+        ControllerHandler.InputDeviceContext existing = handler.inputDeviceContexts.getInt(event.getDeviceId());
+        if (existing != null) return existing;
+        boolean pending = handler.classifier.awaitingGamepadButton(device);
+        if (pending && (!(event instanceof KeyEvent key) || key.getAction() != KeyEvent.ACTION_DOWN || key.getRepeatCount() != 0
+                || (key.getFlags() & KeyEvent.FLAG_FALLBACK) != 0 || !KeyEvent.isGamepadButton(key.getKeyCode()))) {
+            return null;
+        }
+        ControllerHandler.InputDeviceContext context = handler.slots.getOrCreateInputDeviceContext(event.getDeviceId(), device);
+        if (pending) {
+            LimeLog.info("Stream summary: Android input confirmed by gamepad button");
+            handler.slots.announcePresence();
+        }
+        return context;
     }
 
     private int packFusionContext(int count, int buttons, byte lt, byte rt, short lx, short ly, short rx, short ry) {
@@ -812,7 +828,7 @@ final class ControllerGamepadRouter {
                 dy = (short) context.mouseMoveAccumY.scale(context.mouseTickFloatOut[1], dtScale);
             }
             if (dx != 0 || dy != 0) {
-                handler.conn.sendMouseMove(dx, dy);
+                sendMouseMove(dx, dy);
             }
         }
         if ((flags & 2) != 0) {
@@ -823,7 +839,7 @@ final class ControllerGamepadRouter {
                 dy = (short) context.mouseMoveAccumY.scale(context.mouseTickFloatOut[3], dtScale);
             }
             if (dx != 0 || dy != 0) {
-                handler.conn.sendMouseMove(dx, dy);
+                sendMouseMove(dx, dy);
             }
         }
         if ((flags & 4) != 0) {
@@ -843,6 +859,11 @@ final class ControllerGamepadRouter {
 
         // Requeue the callback
         handler.mainThreadHandler.postDelayed(self, context.mouseEmulationReportPeriod);
+    }
+
+    private void sendMouseMove(short dx, short dy) {
+        handler.conn.sendMouseMove(dx, dy);
+        if (handler.gestures != null) handler.gestures.onControllerMouseMove();
     }
 
     void toggleMouseEmulation(ControllerHandler.GenericControllerContext context) {

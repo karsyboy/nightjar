@@ -141,7 +141,47 @@ unsafe fn chosen_path(files: *const *const c_char) -> Result<Option<std::path::P
     }
 }
 
+/// One file from iOS's own picker: SDL has no file dialog there. `extension` as for
+/// [`crate::ios_bridge::pick_files`].
+fn choose_on_ios(extension: Option<&CStr>) -> FileChoice {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    crate::ios_bridge::pick_files(
+        extension,
+        false,
+        Box::new(move |chosen| {
+            let _ = sender.send(chosen.map(|files| files.into_iter().next()));
+        }),
+    );
+    receiver
+}
+
+/// Where an iPhone or iPad saves without asking: `name` in Nightjar's folder of the Files app, or
+/// that folder.
+fn save_on_ios(name: Option<&str>) -> FileChoice {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _ = sender.send(in_folder(nightjar_desktop_config::downloads_dir(), name));
+    receiver
+}
+
+fn in_folder(folder: Option<PathBuf>, name: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let folder = folder.ok_or("This app has no folder to save files in.")?;
+    Ok(Some(match name {
+        Some(name) => folder.join(name),
+        None => folder,
+    }))
+}
+
+/// The name an export of the shortcuts is offered or saved under.
+const SHORTCUTS_FILE: &CStr = c"nightjar-shortcuts.json";
+
 pub fn choose_json_file(window: *mut SDL_Window, save: bool) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return if save {
+            save_on_ios(SHORTCUTS_FILE.to_str().ok())
+        } else {
+            choose_on_ios(Some(c"json"))
+        };
+    }
     struct Request {
         sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
         filter: SDL_DialogFileFilter,
@@ -172,7 +212,7 @@ pub fn choose_json_file(window: *mut SDL_Window, save: bool) -> FileChoice {
                 window,
                 &(*request).filter,
                 1,
-                c"nightjar-shortcuts.json".as_ptr(),
+                SHORTCUTS_FILE.as_ptr(),
             );
         } else {
             SDL_ShowOpenFileDialog(
@@ -192,6 +232,9 @@ pub fn choose_json_file(window: *mut SDL_Window, save: bool) -> FileChoice {
 /// Where to save the latency CSV (Settings → Advanced → Export latency CSV), Android's
 /// `nightjar-latency.csv` offered by name.
 pub fn choose_csv_file(window: *mut SDL_Window) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return save_on_ios(Some("nightjar-latency.csv"));
+    }
     struct Request {
         sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
         filter: SDL_DialogFileFilter,
@@ -230,6 +273,9 @@ pub fn choose_csv_file(window: *mut SDL_Window) -> FileChoice {
 /// Opens a system file picker filtered to Adobe `.cube` 3D LUT files (`pattern = "cube"`,
 /// matching SDL's extension-only filter syntax without wildcards).
 pub fn choose_cube_file(window: *mut SDL_Window) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return choose_on_ios(Some(c"cube"));
+    }
     struct Request {
         sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
         filter: SDL_DialogFileFilter,
@@ -266,8 +312,16 @@ pub fn choose_cube_file(window: *mut SDL_Window) -> FileChoice {
     receiver
 }
 
-/// A folder (`folder`) or a file of any type, to open.
+/// A folder (`folder`) or a file of any type, to open. On iPhone and iPad the folder is Nightjar's
+/// own in the Files app: another app's is not Nightjar's to write to later.
 pub fn choose_path(window: *mut SDL_Window, folder: bool) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return if folder {
+            save_on_ios(None)
+        } else {
+            choose_on_ios(None)
+        };
+    }
     type Sender = std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>;
     unsafe extern "C" fn chosen(
         userdata: *mut std::ffi::c_void,
@@ -311,6 +365,10 @@ pub type FilesChosen = Box<dyn FnOnce(Result<Vec<std::path::PathBuf>, String>) +
 /// Shows the system's dialog to open any number of files of any type. `done` gets them, on
 /// whatever thread SDL calls back on.
 pub fn choose_files(window: *mut SDL_Window, done: FilesChosen) {
+    if cfg!(target_os = "ios") {
+        crate::ios_bridge::pick_files(None, true, done);
+        return;
+    }
     unsafe extern "C" fn chosen(
         userdata: *mut std::ffi::c_void,
         files: *const *const c_char,
@@ -442,8 +500,8 @@ fn compatible_fullscreen_geometry(
     !scale.is_finite() || scale <= 1.0
 }
 
-/// Returns whether applying `chosen` via `SDL_SetWindowFullscreenMode` actually changes the
-/// active display mode, rather than being a redundant switch that should stay borderless.
+/// Returns whether applying `chosen` via `SDL_SetWindowFullscreenMode` brings the stream (its
+/// pixels and refresh in `target`) anything, rather than being a switch that should stay borderless.
 ///
 /// Non-macOS platforms always apply `chosen` (on Windows, exclusive fullscreen also changes DWM
 /// composition bypass and presentation timing even when the mode matches the desktop).
@@ -451,10 +509,17 @@ fn compatible_fullscreen_geometry(
 /// equality (`mode == display->current_mode`), which is always false between
 /// `SDL_GetFullscreenDisplayModes` entries and `&display->desktop_mode`. Passing an already-active
 /// mode still runs `CGDisplayFade` and `CGDisplaySetDisplayMode` on stream start and exit.
+/// Every switch also sets up the link to an external display again. In the report of nightjar#355
+/// that happened three seconds into the stream, the display coprocessor stopped answering within a
+/// minute, and macOS restarted the Mac. So a display keeps a mode that already shows all of the
+/// stream evenly, and switches only for more of its pixels, for a refresh it lacks, or away from a
+/// refresh that is no whole multiple of the stream's rate (60 fps on 144 Hz), where pictures would
+/// stay for two and three refreshes in turn.
 fn needs_display_mode_switch(
     macos: bool,
     current: Option<FullscreenModeCandidate>,
     chosen: FullscreenModeCandidate,
+    target: (i32, i32, f32),
 ) -> bool {
     if !macos {
         return true;
@@ -468,17 +533,27 @@ fn needs_display_mode_switch(
     if cur.pixel_density.is_finite() && cur.pixel_density > 1.0 {
         return false;
     }
-    let same_size = cur.w == chosen.w && cur.h == chosen.h;
-    let same_density = if cur.pixel_density.is_finite() && chosen.pixel_density.is_finite() {
-        (cur.pixel_density - chosen.pixel_density).abs() <= 1e-3
-    } else {
-        true
-    };
-    let same_refresh = (cur.refresh_rate.is_finite()
-        && chosen.refresh_rate.is_finite()
-        && (cur.refresh_rate - chosen.refresh_rate).abs() <= 0.5)
-        || (cur.refresh_rate <= 0.0 && chosen.refresh_rate <= 0.0);
-    !(same_size && same_density && same_refresh)
+    let (width, height, refresh_hz) = target;
+    let more_pixels = chosen.w.min(width) > cur.w || chosen.h.min(height) > cur.h;
+    // A display that does not tell its refresh (0) is left alone.
+    let faster = cur.refresh_rate > 0.0
+        && cur.refresh_rate + 0.5 < refresh_hz
+        && cur.refresh_rate + 0.5 < chosen.refresh_rate;
+    let evener = cur.refresh_rate > 0.0
+        && !shows_evenly(cur.refresh_rate, refresh_hz)
+        && shows_evenly(chosen.refresh_rate, refresh_hz);
+    more_pixels || faster || evener
+}
+
+/// Whether each picture of a stream at `fps` stays for the same number of a display's refreshes.
+/// `nightjar_policy::vsync::rate_multiple` stops at the 4 a swap chain can hold; a 360 Hz display
+/// shows 60 fps evenly all the same.
+fn shows_evenly(refresh_hz: f32, fps: f32) -> bool {
+    let (refresh_hz, fps) = (f64::from(refresh_hz), f64::from(fps));
+    let multiple = (refresh_hz / fps).round();
+    multiple >= 1.0
+        && (refresh_hz - fps * multiple).abs()
+            <= nightjar_policy::vsync::RATE_TOLERANCE_HZ * multiple
 }
 
 /// Returns whether a fullscreen window's logical position and size cover `display_bounds`
@@ -666,7 +741,12 @@ pub unsafe fn enter_exclusive_fullscreen(
                 ) {
                     let chosen_ptr = mode_ptrs[idx];
                     let chosen = candidates[idx];
-                    if needs_display_mode_switch(cfg!(target_os = "macos"), current, chosen) {
+                    if needs_display_mode_switch(
+                        cfg!(target_os = "macos"),
+                        current,
+                        chosen,
+                        (target_w_px, target_h_px, target_refresh_hz),
+                    ) {
                         if SDL_SetWindowFullscreenMode(window, chosen_ptr) {
                             applied_exclusive = true;
                         } else {
@@ -707,7 +787,14 @@ pub unsafe fn enter_exclusive_fullscreen(
         }
         let is_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
         // A Wayland compositor need not expose the window's screen position.
-        let misplaced = cfg!(target_os = "macos") && window_covers_display(window) == Some(false);
+        let macos = cfg!(target_os = "macos");
+        let mut misplaced = macos && window_covers_display(window) == Some(false);
+        if misplaced && synced && is_fullscreen {
+            // SDL placed the window by the height the display had before the switch. The same mode
+            // again only places it anew; going back would switch the display a second time at once.
+            SDL_SetWindowFullscreenMode(window, SDL_GetWindowFullscreenMode(window));
+            misplaced = window_covers_display(window) == Some(false);
+        }
         if !entered || !synced || !is_fullscreen || misplaced {
             eprintln!(
                 "nightjar: exclusive fullscreen did not cover the display; retrying borderless fullscreen"

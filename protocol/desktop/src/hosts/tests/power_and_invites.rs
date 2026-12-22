@@ -2,6 +2,7 @@
 
 use super::classic_and_links::{INFO, PEM};
 use super::*;
+use nightjar_policy::away::PathFailure;
 
 const TOKEN_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const TOKEN_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
@@ -130,13 +131,80 @@ fn the_engines_invite_errors_are_the_ones_translated() {
         nightjar_core::invite::INTERNET_OFF,
     ] {
         crate::strings::with_lang(crate::strings::Lang::De, || {
-            assert_ne!(invite_error(known), known, "{known} has a German text");
+            assert_ne!(
+                invite_error(known, PathFailure::Unknown),
+                known,
+                "{known} has a German text"
+            );
         });
     }
     assert_eq!(
-        invite_error("the PC did not answer"),
+        invite_error("the PC did not answer", PathFailure::Unknown),
         "the PC did not answer"
     );
+    // The PC's own reason is quoted in the app's language, whatever it says about a path.
+    let reason = "Pairing is turned off on this PC. Turn it on there, then try again.";
+    let said = nightjar_policy::hosts::invite_refused_because(reason);
+    crate::strings::with_lang(crate::strings::Lang::De, || {
+        assert_eq!(
+            invite_error(&said, PathFailure::PcSilent),
+            format!("Der PC sagt: „{reason}“")
+        );
+    });
+    // A friend whose invite did not reach the PC reads what to do, not every path that was tried.
+    for reason in [
+        nightjar_core::internet::path_failure(
+            "a direct internet path: the PC did not answer in time",
+        ),
+        PathFailure::NetworkBlocks,
+    ] {
+        assert_ne!(reason, PathFailure::Unknown);
+        let words = invite_error(
+            "The PC could not be reached. Tried IPv6: no answer.",
+            reason,
+        );
+        assert!(words.contains("It hasn’t been used up."), "{words}");
+    }
+}
+
+/// The details page takes the engine's words apart: every reason it can give has its translation.
+#[test]
+fn the_engines_words_for_an_unreachable_pc_are_the_ones_translated() {
+    use nightjar_core::internet::{InternetPath, Outcome, failure_message};
+    use nightjar_desktop_ui::unreachable::unreachable_text;
+    use rubylight_traverse::client::{
+        BOTH_SYMMETRIC, PC_SILENT, RECORD_NOT_FOUND, RECORD_NOT_STORED, UDP_BLOCKED,
+    };
+    let reasons = [
+        BOTH_SYMMETRIC,
+        PC_SILENT,
+        RECORD_NOT_FOUND,
+        RECORD_NOT_STORED,
+        UDP_BLOCKED,
+    ];
+    let tried = |lan: Outcome, punched: Outcome| {
+        failure_message(&[
+            (InternetPath::Lan, lan.clone()),
+            (InternetPath::Ipv6, lan.clone()),
+            (InternetPath::MappedIpv4, lan),
+            (InternetPath::Punched, punched),
+        ])
+    };
+    let mut all = vec![
+        tried(Outcome::Unknown, Outcome::Unknown),
+        tried(Outcome::NoAnswer, Outcome::NoAnswer),
+    ];
+    all.extend(reasons.map(|why| tried(Outcome::NoAnswer, Outcome::Failed(why.into()))));
+    crate::strings::with_lang(crate::strings::Lang::De, || {
+        for words in all {
+            let shown = unreachable_text(&words);
+            assert_eq!(shown.lines().count(), 4, "{shown}");
+            for line in shown.lines() {
+                let (_, outcome) = line.split_once(": ").unwrap();
+                assert!(!words.contains(outcome), "{outcome} is still English");
+            }
+        }
+    });
 }
 
 const OTHER_PEM: &str = "-----BEGIN CERTIFICATE-----
@@ -186,6 +254,88 @@ fn an_invite_never_replaces_the_certificate_of_a_pc_paired_with_another_one() {
     let record = &hosts.list[0].record;
     assert_eq!(record.server_certificate.as_deref(), Some(PEM));
     assert_eq!(record.internet_play.as_deref(), Some("its own"));
+}
+
+#[test]
+fn a_punched_invite_keeps_the_lan_address_and_supersedes_an_old_internet_read() {
+    let mut known = paired_record("HOST-1");
+    known.server_certificate = Some(PEM.into());
+    known.internet_play = Some("old".into());
+    let lan = known.address.clone();
+    let mut hosts = Hosts::without_discovery(vec![known], Arc::new(|| {}));
+    let host = &mut hosts.list[0];
+    host.native.loading = true;
+    host.native.full_at = Some(std::time::Instant::now());
+    host.hub_inflight = true;
+    let direct_probe = host.internet_polls.clone();
+    let persist = host
+        .hub_persist_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let stale = Event::InternetPlay {
+        id: host.id,
+        epoch: host.native_epoch,
+        unique_id: host.record.unique_id.clone(),
+        result: Ok("old".into()),
+    };
+    let mut redeemed = redeemed_as("HOST-1", PEM);
+    redeemed.path = nightjar_core::internet::InternetPath::Punched;
+    redeemed.address = "127.78.1.2:48989".parse().unwrap();
+    hosts.apply_invite(&redeemed).unwrap();
+    hosts.sender.send(stale).unwrap();
+    hosts.drain(&egui::Context::default());
+    let host = &hosts.list[0];
+    assert_eq!(host.record.address, lan);
+    assert_eq!(host.record.http_port, 48989);
+    assert_eq!(host.record.internet_play.as_ref(), Some(&redeemed.reply));
+    assert_eq!(host.reach, Reach::Offline);
+    assert!(direct_probe.is_cancelled());
+    assert!(!host.internet_polls.is_cancelled());
+    assert!(!host.native.loading);
+    assert!(host.native.full_at.is_none());
+    assert!(!host.hub_inflight);
+    assert_ne!(
+        host.hub_persist_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+        persist
+    );
+}
+
+/// The library opens right after the invite, before the device's own tunnel is up.
+#[test]
+fn a_pc_reads_as_being_checked_right_after_a_punched_invite() {
+    // Takes the connection and never answers, so the real check stays out.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for listed in [false, true] {
+        let mut known = paired_record("HOST-1");
+        known.server_certificate = Some(PEM.into());
+        known.address = "127.0.0.1".into();
+        let records = if listed { vec![known] } else { Vec::new() };
+        let mut hosts = Hosts::without_discovery(records, Arc::new(|| {}));
+        hosts.identity = Some(Arc::new(ClientIdentity::generate().unwrap()));
+        let mut redeemed = redeemed_as("HOST-1", PEM);
+        redeemed.path = nightjar_core::internet::InternetPath::Punched;
+        redeemed.address = silent.local_addr().unwrap();
+        redeemed.https_port = redeemed.address.port();
+        let id = hosts.apply_invite(&redeemed).unwrap();
+        let host = hosts.get(id).unwrap();
+        assert_eq!(hosts.list.len(), 1);
+        assert_eq!(host.reach, Reach::Offline, "the first check may punch");
+        assert!(host.checking, "listed before: {listed}");
+        // Only this check's answer ends it.
+        let (seq, address) = (host.poll_seq, host.record.address.clone());
+        for (seq, checking) in [(seq - 1, true), (seq, false)] {
+            let event = Event::Info {
+                id,
+                seq,
+                address: address.clone(),
+                path: InfoPath::Plain,
+                result: Err("no answer".into()),
+            };
+            hosts.sender.send(event).unwrap();
+            hosts.drain(&egui::Context::default());
+            assert_eq!(hosts.get(id).unwrap().checking, checking);
+        }
+    }
 }
 
 #[test]
@@ -911,6 +1061,12 @@ fn another_certificate_at_the_address_keeps_the_pairing_and_the_unique_id() {
     info_lands(&mut hosts, id, native_info());
     let error = poll_error(&nightjar_core::http::Error::CertificateMismatch);
     assert_eq!(error, ANOTHER_PC_ANSWERS);
+    // The PC's own web console, whose 401 says nothing about the pairing either.
+    let console = nightjar_core::http::Error::Status {
+        code: 401,
+        message: "Unauthorized".into(),
+    };
+    assert_eq!(poll_error(&console), ANOTHER_PC_ANSWERS);
     let seq = hosts.list[0].info_seq + 1;
     send(
         &mut hosts,
@@ -1197,6 +1353,76 @@ fn away_wake_keys_follow_native_offerings_unpair_and_remove() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The network of a device at `address`.
+fn subnet(address: [u8; 4]) -> Vec<crate::hosts::wake_relay::Subnet> {
+    vec![crate::hosts::wake_relay::Subnet {
+        address: u32::from(std::net::Ipv4Addr::from(address)),
+        prefix: 24,
+    }]
+}
+
+/// From another network the signal rarely reaches the PC: the player hears that at once, with what
+/// works, instead of after a minute. Retry still sends it, as a routed home network needs.
+#[test]
+fn a_wake_from_another_network_says_what_works_before_it_sends_anything() {
+    let mut rec = paired_record("uid-away");
+    rec.mac = Some("02:00:00:00:00:01".into());
+    rec.address = "192.168.178.20".into();
+    let mut hosts = Hosts::without_discovery(vec![rec], Arc::new(|| {}));
+    let id = hosts.list[0].id;
+    hosts.list[0].reach = Reach::Offline;
+    let hotel = subnet([10, 20, 30, 5]);
+    let away = |start: WakeStart| match start {
+        WakeStart::Away { body } => Some(body),
+        _ => None,
+    };
+
+    let body = away(hosts.start_wake_on(id, 1, &hotel)).expect("told first");
+    assert!(body.contains("isn’t on the network of"), "{body}");
+    assert!(body.contains("Retry"), "{body}");
+    assert!(matches!(hosts.start_wake_on(id, 2, &hotel), WakeStart::Lan));
+
+    // With a streaming app that has the relay, the words lead to it.
+    hosts.wake_anyway = None;
+    hosts.wake_relay_keys.apply(
+        "uid-away",
+        crate::hosts::wake_relay::WakeRelaySync::Offered(None),
+    );
+    let body = away(hosts.start_wake_on(id, 3, &hotel)).expect("told first");
+    assert!(body.contains("Remote wake relay"), "{body}");
+
+    // A friend's PC, known through an invite: nobody leaves that one on before going out.
+    hosts.wake_anyway = None;
+    let own_pc = hosts.list[0].record.clone();
+    let record = &mut hosts.list[0].record;
+    record.address = "203.0.113.5".into();
+    record.manual = true;
+    (record.local_endpoint, record.manual_endpoint) = (None, None);
+    record.internet_play = Some(format!(
+        r#"{{"version":1,"enabled":true,"secret":"{}","externalIpv4":"203.0.113.5","ports":{{"http":47989,"https":47984,"rtsp":48010,"video":47998,"audio":48000,"control":47999,"mic":48002}}}}"#,
+        "ab".repeat(32)
+    ));
+    record.sync_slots_from_shared();
+    let body = away(hosts.start_wake_on(id, 7, &hotel)).expect("told first");
+    assert!(body.contains("Ask someone there"), "{body}");
+    hosts.list[0].record = own_pc;
+
+    // Nobody presses Retry on an automatic start.
+    hosts.wake_anyway = None;
+    hosts.wake_from_anywhere(id);
+    assert!(matches!(hosts.start_wake_on(id, 4, &hotel), WakeStart::Lan));
+
+    // At home, without a network, and where the player's router forwards it: sent at once.
+    hosts.wake_anyway = None;
+    for own in [subnet([192, 168, 178, 37]), Vec::new()] {
+        assert!(matches!(hosts.start_wake_on(id, 5, &own), WakeStart::Lan));
+    }
+    hosts.list[0].record.manual = true;
+    hosts.list[0].record.address = "home.example.org".into();
+    hosts.list[0].record.other_addresses = vec!["192.168.178.20".into()];
+    assert!(matches!(hosts.start_wake_on(id, 6, &hotel), WakeStart::Lan));
+}
+
 #[test]
 fn wake_on_lan_disabled_globally_or_per_pc_blocks_start_wake_and_wake() {
     let mut rec = paired_record("uid-wol-gate");
@@ -1218,7 +1444,8 @@ fn wake_on_lan_disabled_globally_or_per_pc_blocks_start_wake_and_wake() {
     hosts.list[0].reach = Reach::Offline;
 
     // Default (global true, no per-PC override): start_wake proceeds.
-    assert!(matches!(hosts.start_wake(id, 1), WakeStart::Lan));
+    let home = subnet([192, 168, 178, 37]);
+    assert!(matches!(hosts.start_wake_on(id, 1, &home), WakeStart::Lan));
 
     // Global wake_on_lan = false blocks start_wake, away-wake fallback, and direct wake().
     hosts.set_wake_on_lan(false);
@@ -1240,7 +1467,7 @@ fn wake_on_lan_disabled_globally_or_per_pc_blocks_start_wake_and_wake() {
     };
     enable_pc.capture(&s_on, &["wake_on_lan"]);
     hosts.list[0].record.settings = Some(enable_pc);
-    assert!(matches!(hosts.start_wake(id, 3), WakeStart::Lan));
+    assert!(matches!(hosts.start_wake_on(id, 3, &home), WakeStart::Lan));
 
     // Per-PC override `wake_on_lan: false` blocks waking this PC even when global is true.
     hosts.set_wake_on_lan(true);

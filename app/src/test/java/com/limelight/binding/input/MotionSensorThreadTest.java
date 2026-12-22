@@ -1,6 +1,7 @@
 package com.limelight.binding.input;
 
 import android.app.Application;
+import android.content.ComponentName;
 import android.content.Context;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -15,10 +16,12 @@ import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
@@ -51,6 +54,14 @@ import static org.junit.Assert.*;
 public class MotionSensorThreadTest {
     private static final long WAIT_MS = 5000;
     private static final float DEGREES = 57.2957795f;
+
+    /** Robolectric answers a binding without a binder, which Android never does: no SHIELD controller service runs here. */
+    @Before
+    public void withoutControllerServices() {
+        Application app = RuntimeEnvironment.getApplication();
+        org.robolectric.Shadows.shadowOf(app).declareComponentUnbindable(
+                new ComponentName("com.nvidia.blakepairing", "com.nvidia.blakepairing.AccessoryService"));
+    }
 
     /** A sensor manager that remembers the handler and the sampling period of each registration. */
     @Implements(SensorManager.class)
@@ -204,6 +215,7 @@ public class MotionSensorThreadTest {
             SensorEventListener gyro = pad.context.gyroListener;
             SensorEventListener accel = pad.context.accelListener;
             assertTrue(pad.recorded.hasListener(gyro));
+            assertFalse(pad.handler.motion.forwardingDeviceGyro());
             assertTrue(pad.recorded.hasListener(accel));
 
             Handler handler = pad.recorded.handlers.get(gyro);
@@ -224,6 +236,38 @@ public class MotionSensorThreadTest {
                     gyro(0.5f, -0.25f, 1f),
                     MotionSensorThread.NAME + ": pad 0 type " + MoonBridge.LI_MOTION_TYPE_ACCEL + " 1.0 2.0 9.5",
                     gyro(0.75f, 0f, -1f)), pad.connection.motion);
+        } finally {
+            pad.handler.destroy();
+        }
+    }
+
+    // The PC's requests come on the control thread and wait for the main thread together.
+    @Test
+    public void requestsThatWaitForTheMainThreadRegisterOnlyTheNewestRateOfEachSensor() throws Exception {
+        Pad pad = new Pad();
+        try {
+            Thread control = new Thread(() -> {
+                for (short rate : new short[] {100, 0, 200, 50}) {
+                    pad.handler.handleSetMotionEventState((short) 0, MoonBridge.LI_MOTION_TYPE_GYRO, rate);
+                }
+                pad.handler.handleSetMotionEventState((short) 0, MoonBridge.LI_MOTION_TYPE_ACCEL, (short) 100);
+            });
+            control.start();
+            control.join(WAIT_MS);
+            assertTrue("nothing is registered on the control thread", pad.recorded.handlers.isEmpty());
+
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("one registration per sensor", 2, pad.recorded.handlers.size());
+            assertEquals(20_000, (int) pad.recorded.periodsUs.get(pad.context.gyroListener));
+            assertEquals(10_000, (int) pad.recorded.periodsUs.get(pad.context.accelListener));
+
+            // A later request is a new one.
+            Thread stop = new Thread(() -> pad.handler.handleSetMotionEventState(
+                    (short) 0, MoonBridge.LI_MOTION_TYPE_GYRO, (short) 0));
+            stop.start();
+            stop.join(WAIT_MS);
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertNull(pad.context.gyroListener);
         } finally {
             pad.handler.destroy();
         }
@@ -465,6 +509,10 @@ public class MotionSensorThreadTest {
             assertNotNull(ctx.gyroListener);
             assertTrue("accel registered on controller SensorManager", padShadow.hasListener(ctx.accelListener));
             assertTrue("gyro registered on device SensorManager", deviceShadow.hasListener(ctx.gyroListener));
+            assertTrue(handler.motion.forwardingDeviceGyro());
+            handler.handleSetMotionEventState(ctx.controllerNumber, MoonBridge.LI_MOTION_TYPE_GYRO, (short) 0);
+            assertFalse(handler.motion.forwardingDeviceGyro());
+            assertTrue(padShadow.hasListener(ctx.accelListener));
 
             String diag = ControllerMotionBridge.formatMotionDiagnostics(
                     0x054c, 0x0ce6, true, true, true, ctx.sensorManager, ctx.gyroSensorManager, deviceSensors);

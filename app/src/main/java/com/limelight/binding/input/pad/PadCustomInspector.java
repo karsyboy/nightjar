@@ -44,6 +44,11 @@ final class PadCustomInspector {
     private final float density;
     private boolean binding;
 
+    private TextView gyroMode, gyroValue;
+    private LinearLayout gyroOptions;
+    private SeekBar gyroSensitivity;
+    private SwitchCompat gyroAcceleration;
+
     // Zone inspector widgets
     private final TextView[] kindChips = new TextView[4];
     private final TextView[] presetChips = new TextView[4];
@@ -122,6 +127,7 @@ final class PadCustomInspector {
                 if (z == null || z.kind == k) return;
                 editor.recordCheckpoint();
                 z.kind = k;
+                if (k.isMove()) z.gyro = null;
                 if (k == PadTouchZone.Kind.MOVE_WASD && z.tapAction != PadTouchZone.TapAction.NONE) {
                     z.tapAction = PadTouchZone.TapAction.NONE;
                 }
@@ -239,6 +245,28 @@ final class PadCustomInspector {
         tapBlock.addView(tRow);
         tapRow = tapBlock;
         lookCol.addView(tapBlock, marginLp(0, 0, 0, gap));
+        gyroMode = makeChip("");
+        gyroMode.setMaxLines(3);
+        gyroMode.setOnClickListener(v -> PadGyroPicker.show(context, editor));
+        lookCol.addView(gyroMode);
+        gyroOptions = new LinearLayout(context);
+        gyroOptions.setOrientation(LinearLayout.VERTICAL);
+        gyroValue = new TextView(context);
+        gyroSensitivity = makeSeekRow(gyroOptions, context.getString(R.string.touch_gyro_sensitivity),
+                gyroValue, PadTouchZone.MAX_SENSITIVITY - PadTouchZone.MIN_SENSITIVITY, progress -> {
+                    PadTouchZone z = editor.selectedZone();
+                    if (z == null || z.gyro == null) return;
+                    z.gyro = z.gyro.tune(progress + PadTouchZone.MIN_SENSITIVITY, z.gyro.accelerate);
+                });
+        gyroAcceleration = makeSwitch(context.getString(R.string.touch_gyro_accel), checked -> {
+            PadTouchZone z = editor.selectedZone();
+            if (binding || z == null || z.gyro == null) return;
+            editor.recordCheckpoint();
+            z.gyro = z.gyro.tune(z.gyro.sensitivity, checked);
+            editor.notifyEdited();
+        });
+        gyroOptions.addView(gyroAcceleration);
+        lookCol.addView(gyroOptions);
         lookGroup = lookCol;
         zoneSection.addView(lookCol);
 
@@ -420,6 +448,13 @@ final class PadCustomInspector {
             deadzoneBar.setProgress(dz);
             deadzoneValue.setText(dz + "%");
         } else {
+            gyroMode.setText(PadGyroPicker.label(context, zone.gyro));
+            gyroOptions.setVisibility(zone.gyro == null ? View.GONE : View.VISIBLE);
+            if (zone.gyro != null) {
+                gyroSensitivity.setProgress(zone.gyro.sensitivity - PadTouchZone.MIN_SENSITIVITY);
+                gyroValue.setText(java.text.NumberFormat.getPercentInstance().format(zone.gyro.sensitivity / 100d));
+                gyroAcceleration.setChecked(zone.gyro.accelerate);
+            }
             int sensProg = Math.max(0, Math.min(
                     PadTouchZone.MAX_SENSITIVITY - PadTouchZone.MIN_SENSITIVITY,
                     zone.sensitivityPercent - PadTouchZone.MIN_SENSITIVITY));
@@ -711,6 +746,7 @@ final class PadCustomInspector {
         parent.addView(header, marginLp(0, dp(4), 0, 0));
 
         SeekBar bar = new SeekBar(context);
+        describe(bar, title, valueView);
         bar.setMax(max);
         bar.setMinimumHeight(dp(48));
         final Object[] activeRun = { new Object() };
@@ -742,6 +778,18 @@ final class PadCustomInspector {
         return bar;
     }
 
+    /** Its title and value stand beside a slider: TalkBack reads them with it instead of a share of its range. */
+    static void describe(SeekBar bar, CharSequence title, TextView value) {
+        bar.setContentDescription(title);
+        value.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(android.text.Editable text) {
+                ViewCompat.setStateDescription(bar, text.toString());
+            }
+        });
+    }
+
     private TextView makeSectionLabel(String title) {
         TextView label = new TextView(context);
         label.setText(title);
@@ -756,7 +804,7 @@ final class PadCustomInspector {
         TextView chip = new TextView(context);
         chip.setText(text);
         chip.setGravity(Gravity.CENTER);
-        chip.setMaxLines(1);
+        chip.setMaxLines(2);
         chip.setHorizontallyScrolling(false);
         chip.setEllipsize(TextUtils.TruncateAt.END);
         chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);

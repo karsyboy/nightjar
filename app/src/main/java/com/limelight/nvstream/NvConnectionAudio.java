@@ -15,17 +15,22 @@ import android.os.Process;
 import android.os.SystemClock;
 
 import com.limelight.LimeLog;
+import com.limelight.R;
+import com.limelight.binding.audio.AndroidAudioRenderer;
 import com.limelight.binding.audio.AudioPassthrough;
 import com.limelight.binding.audio.MicProcessing;
 import com.limelight.binding.audio.MicRoute;
 import com.limelight.binding.audio.MicrophoneCapture;
 import com.limelight.binding.audio.MicrophoneStatus;
+import com.limelight.binding.audio.SilentAudioRenderer;
+import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarSessionJni;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.Collection;
+import java.util.function.IntUnaryOperator;
 
 final class NvConnectionAudio {
     private static final int RECORD_AUDIO_CHECK = 0;
@@ -117,6 +122,10 @@ final class NvConnectionAudio {
     }
 
     static int snapshot(NvConnection conn) {
+        return snapshot(conn, conn.micMuted);
+    }
+
+    private static int snapshot(NvConnection conn, boolean micMuted) {
         Collection<NvConnection.ControllerMicrophoneState> vals = conn.controllerMicrophones.values();
         int n = vals.size();
         boolean[] allowed = new boolean[n];
@@ -129,7 +138,7 @@ final class NvConnectionAudio {
             hostMuted[i] = s.hostMuted;
             i++;
         }
-        return NightjarSessionJni.micRouteSnapshot(conn.micMuted, allowed, ready, hostMuted);
+        return NightjarSessionJni.micRouteSnapshot(micMuted, allowed, ready, hostMuted);
     }
 
     static boolean controllerMicrophoneOwnsRoute(NvConnection conn) {
@@ -138,6 +147,10 @@ final class NvConnectionAudio {
 
     static boolean isMicrophoneMutedForReconnect(NvConnection conn) {
         return (snapshot(conn) & 2) != 0;
+    }
+
+    static boolean isMicrophoneMutedByController(NvConnection conn) {
+        return conn.controllerLeftMuted || (snapshot(conn, false) & 2) != 0;
     }
 
     static MicrophoneStatus getMicrophoneStatus(NvConnection conn) {
@@ -184,6 +197,7 @@ final class NvConnectionAudio {
             if (state == null && previous != null && previous.hostMuted) {
                 hostMutedChanged = !conn.micMuted;
                 conn.micMuted = true;
+                conn.controllerLeftMuted = true;
             }
             if (state == null) conn.controllerMicrophones.remove(owner);
             else conn.controllerMicrophones.put(owner, state);
@@ -293,9 +307,44 @@ final class NvConnectionAudio {
         }
     }
 
-    static int audioPassthroughCodecs(boolean enabled, boolean muted, int channels) {
-        if (!enabled || muted) return 0;
-        int codecs = AudioPassthrough.playableCodecs(channels);
+    /** Local to one start, including a resume. A zero mask must also replace the last bridge request. */
+    record Passthrough(boolean wanted, int selected, int codecs) {
+        int fallbackMessage(long activeCodec) {
+            if (!wanted || activeCodec != MoonBridge.AUDIO_CODEC_OPUS) return 0;
+            return codecs == 0 ? R.string.audio_passthrough_output_fallback : R.string.audio_passthrough_host_fallback;
+        }
+
+        /** Automatic names the formats it asked the PC for, or the setting when the output takes none. */
+        private String asked(Context context) {
+            int formats = selected != 0 ? selected : codecs;
+            return formats != 0 ? AudioPassthrough.names(formats)
+                    : context.getString(R.string.title_checkbox_audio_passthrough);
+        }
+
+        void afterStart(Context context, NvConnectionListener listener) {
+            if (!wanted) return;
+            long[] stats = new long[MoonBridge.AUDIO_STATS_FIELDS];
+            if (!MoonBridge.getAudioStreamStats(stats)) return;
+            int message = fallbackMessage(stats[MoonBridge.AUDIO_STAT_CODEC]);
+            if (message != 0) {
+                listener.audioPassthroughFallback(context.getString(message, asked(context)));
+            }
+        }
+    }
+
+    static Passthrough passthrough(PreferenceConfiguration prefs, NvApp app, AudioRenderer renderer,
+            int channels, IntUnaryOperator playableCodecs) {
+        // GameConnection selected this renderer after applying PC and game mute overrides.
+        if (!prefs.audioPassthrough || app.getRole() == NvApp.Role.INPUT_ONLY || renderer instanceof SilentAudioRenderer) {
+            return new Passthrough(false, 0, 0);
+        }
+        int selected = prefs.audioPassthroughCodec;
+        int codecs = AudioPassthrough.requestedCodecs(playableCodecs.applyAsInt(channels), selected, channels);
+        if (selected != 0) {
+            if (codecs != 0 && renderer instanceof AndroidAudioRenderer output
+                    && !output.preferredOutputSupports(selected, channels)) codecs = 0;
+            return new Passthrough(true, selected, codecs);
+        }
         if (codecs != 0) {
             LimeLog.info(
                     "Audio passthrough: the audio output plays "
@@ -305,16 +354,12 @@ final class NvConnectionAudio {
                             + " channels");
         } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             LimeLog.warning("Audio passthrough: needs Android 10 or later; this stream plays Opus");
-            MoonBridge.bridgeClDisplayMessage(
-                    "Audio passthrough needs Android 10 or later. This stream plays Opus.");
         } else {
             LimeLog.warning(
                     "Audio passthrough: the audio output plays no passthrough format with "
                             + channels
                             + " channels; this stream plays Opus");
-            MoonBridge.bridgeClDisplayMessage(
-                    "This audio output plays no passthrough format. This stream plays Opus.");
         }
-        return codecs;
+        return new Passthrough(true, 0, codecs);
     }
 }

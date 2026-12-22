@@ -52,6 +52,9 @@ pub(super) struct SplitState {
     /// The presenting side's last present: when it went out and came back, or None if it was
     /// refused (the last one still waited for the display).
     pub(super) last_flip: Option<Option<(u64, u64)>>,
+    /// The side that presents: the other side has not shown its first picture yet, so a frame is
+    /// drawn for it even while the window is minimized.
+    pub(super) other_waits: bool,
     /// Display planes (KMS): how the screen is cut and this side's half, while this side presents
     /// and its planes may hold both sides (`kms_scanout::SplitWish`).
     pub(super) planes: Option<(
@@ -232,7 +235,16 @@ impl Streaming {
         }
     }
 
-    /// The half this stream draws in, if it shares the window.
+    /// While the window is minimized or hidden both sides rest together (`render::unseen`): this
+    /// one, which presents, draws no frame that could take the other's pictures. Returns whether
+    /// they do.
+    pub fn split_rests(&mut self, renderer: *mut SDL_Renderer, other: &mut Streaming) -> bool {
+        if let Some(state) = self.split.as_mut() {
+            state.other_waits = !other.first_frame;
+        }
+        other.rests_unseen(renderer, self.draws_unseen())
+    }
+
     /// While the screen selector is up it takes the keys and controllers: they wait for the main
     /// loop instead of leaving for this side's PC from the input filter.
     pub fn set_split_input_held(&mut self, held: bool) {
@@ -244,6 +256,7 @@ impl Streaming {
         self.split.as_ref().is_some_and(|state| state.input_held)
     }
 
+    /// The half this stream draws in, if it shares the window.
     pub fn split_view(&self) -> Option<SplitView> {
         self.split.as_ref().and_then(|state| state.view)
     }
@@ -294,6 +307,10 @@ impl Streaming {
     pub fn draw_split_side(&mut self, renderer: *mut SDL_Renderer) -> bool {
         if self.split_view().is_none() || self.exit.is_some() || self.check_render_device_lost() {
             return false;
+        }
+        // The planes are the presenting side's: the renderer shows this side's pictures.
+        if self.reported_on_planes != self.kms_usable() {
+            self.send_display_caps(renderer);
         }
         let now = session::now_us();
         let overdue = self.skipped.take_due(now);

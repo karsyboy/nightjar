@@ -28,6 +28,11 @@ impl App {
             || self.attempts.is_connecting()
     }
 
+    /// Whether a start is under way or waits for a PIN or for another game to close.
+    pub(crate) fn start_waits(&self) -> bool {
+        self.launch_pending() || self.pending_launch.is_some() || self.pin_pending.is_some()
+    }
+
     /// Resends the wake packets while the PC stays away, and ends the wait when it answers or the
     /// time is up.
     pub(crate) fn wake_step(&mut self) {
@@ -199,19 +204,31 @@ impl App {
         plan.prepared_controllers = self.pads.launch_controllers(&plan.settings);
     }
 
-    /// The PC refused `plan` until the user confirms closing the app it runs: ask.
-    pub(crate) fn ask_replace(&mut self, plan: Box<LaunchPlan>) {
+    /// The PC refused `plan` until the user confirms closing the app it runs: ask, and name the
+    /// other device when one plays it.
+    pub(crate) fn ask_replace(
+        &mut self,
+        plan: Box<LaunchPlan>,
+        played: Option<nightjar_core::http::PlayingOn>,
+    ) {
         eprintln!(
             "nightjar: the PC asks to confirm closing its running app for app {}",
             plan.app.id
         );
-        let running = self.hosts.get(plan.host_id).map_or_else(
-            || tr("the running app").into(),
-            |h| ui::running_name(&h.ui_view()),
-        );
+        let (running, played_on) = match played {
+            Some(played) => (played.app.title, Some(played.device)),
+            None => (
+                self.hosts.get(plan.host_id).map_or_else(
+                    || tr("the running app").into(),
+                    |h| ui::running_name(&h.ui_view()),
+                ),
+                None,
+            ),
+        };
         self.launcher.ask(Dialog::ConfirmReplace {
             app: plan.app.name.clone(),
             running,
+            played_on,
         });
         self.pending_replace = Some(plan);
     }
@@ -251,12 +268,17 @@ impl App {
                 identity,
                 host: second.host_seen(&self.hosts),
                 message: None,
+                waking: self.waking.host() == Some(second.host),
                 busy: false,
                 confirming: false,
             };
             match second.next(&seen) {
                 cli::Step::Wait | cli::Step::OpenApps(_) => {}
                 cli::Step::LoadApps(id) => self.hosts.load_apps(id),
+                cli::Step::Wake(id) => {
+                    self.hosts.wake_from_anywhere(id);
+                    self.command(Command::Wake(id));
+                }
                 cli::Step::Launch(host, app, _) => {
                     let target = cli.launch.split.clone().expect("split screen flags");
                     cli.split_first = None;
@@ -305,6 +327,7 @@ impl App {
             identity: self.hosts.identity().is_some(),
             host: cli.host_seen(&self.hosts),
             message,
+            waking: self.waking.host() == Some(cli.host),
             busy: self.streaming.is_some() || starting,
             confirming: self.pending_replace.is_some() || self.pin_pending.is_some(),
         };
@@ -314,6 +337,10 @@ impl App {
             cli::Step::LoadApps(id) => self.hosts.load_apps(id),
             cli::Step::Launch(host, app, _) if cli.split_second.is_some() => {
                 cli.split_first = Some((host, app));
+            }
+            cli::Step::Wake(id) => {
+                self.hosts.wake_from_anywhere(id);
+                self.command(Command::Wake(id));
             }
             cli::Step::Launch(host, app, resume) => {
                 let kind = if cli.launch.join == Some(app) {
@@ -377,6 +404,9 @@ impl App {
             self.forget_pin_grant();
             return;
         }
+        if from != LaunchFrom::Retry {
+            self.kept = StreamKept::default();
+        }
         // The quit-and-start prompt's start was let through with its quit.
         if from != LaunchFrom::Replace
             && self.pin_holds(
@@ -415,7 +445,22 @@ impl App {
         body: String,
     ) {
         self.split_launch_failed();
-        let (host_id, app_id, ..) = launch;
+        self.show_failure(launch, name, mode, body, ui::Failure::Start);
+    }
+
+    /// The failure card for `launch`, which its first button starts.
+    pub(crate) fn show_failure(
+        &mut self,
+        launch: (u64, i32, bool, LaunchKind),
+        name: Option<String>,
+        mode: Option<(u32, u32, u32, u32)>,
+        body: String,
+        failure: ui::Failure,
+    ) {
+        let (host_id, app_id, resume, kind) = launch;
+        // The poll after a stream can merge its PC into another entry.
+        let host_id = self.hosts.canonical_id(host_id);
+        let launch = (host_id, app_id, resume, kind);
         let host = self.hosts.get(host_id);
         let mode = mode.or_else(|| {
             let host = host?;
@@ -452,10 +497,34 @@ impl App {
             host_id,
             app_id,
             notice: None,
+            hint: None,
         };
         self.failed_launch = Some(launch);
+        // A microphone-only session has no picture to set up.
+        let settings = mode
+            .filter(|_| kind != LaunchKind::MicOnly)
+            .map(ui::settings_line);
         self.launcher
-            .start_failed(view, body, mode.map(ui::settings_line));
+            .connection_failed(view, body, settings, failure);
+    }
+
+    /// This device cannot show what `settings` ask for: the card says `what` and `advice`, and its
+    /// Stream settings lead to the setting to change.
+    fn output_refused(
+        &mut self,
+        launch: (u64, i32, bool, LaunchKind),
+        name: String,
+        settings: &config::Settings,
+        what: &str,
+        advice: &str,
+    ) {
+        let mode = stream::stream_mode(settings, stream_display_of(self.window));
+        self.start_failed(
+            launch,
+            Some(name),
+            Some(mode),
+            format!("{what}\n\n{advice}"),
+        );
     }
 
     /// The PC refused full chroma after `plan`'s launch, so its app runs there: the PC is
@@ -472,7 +541,8 @@ impl App {
             "nightjar: the PC refused full chroma after the launch; starting again without it{}",
             kind.log_suffix()
         );
-        self.full_chroma_off = Some(plan.host_id);
+        self.full_chroma_off = Some(ChromaRetry::HostRefused(plan.host_id));
+        self.kept = self.kept.after(plan);
         // A microphone-only start launches nothing to resume.
         self.launch_ready(plan.host_id, plan.app.id, kind != LaunchKind::MicOnly, kind);
     }
@@ -781,6 +851,10 @@ impl App {
         if let Some(options) = cli_options {
             options.apply(&mut settings);
         }
+        // Reconnect goes back to the stream as the player left it, over a game's own values too.
+        if let Some(menu) = self.kept.menu {
+            menu.apply(&mut settings);
+        }
         let mut controllers_from = ControllersFrom::of_layers(
             !settings.controllers,
             self.launcher.profiles.profile(
@@ -791,6 +865,22 @@ impl App {
             host.record.settings.as_ref(),
             host.record.app_settings(&app.uuid, app.id),
             cli_options.is_some_and(|options| options.multi_controller.is_some()),
+        );
+        let hdr_auto = hdr_is_auto(
+            &settings,
+            [
+                self.launcher
+                    .profiles
+                    .profile(
+                        self.launcher
+                            .network
+                            .kind(&self.launcher.profiles.home_wifi),
+                    )
+                    .map(|profile| &profile.settings),
+                host.record.settings.as_ref(),
+                host.record.app_settings(&app.uuid, app.id),
+            ],
+            cli_options.is_some_and(|options| options.hdr.is_some()),
         );
         if mic_only || app.role(small) == nightjar_core::http::AppRole::InputOnly {
             input_only_settings(&mut settings);
@@ -889,11 +979,16 @@ impl App {
         // Sharper colored text without the GPU renderer starts without it (`full_chroma::decide`), as
         // on a decoder without it; anything else that needs the renderer refuses the stream.
         self.kms_notes.clear();
+        let plain_retry = self.full_chroma_off == Some(ChromaRetry::PlainProbe(host_id));
+        if plain_retry {
+            // Do not switch back to the GPU renderer and invalidate the new plane probe.
+            settings.prefer_yuv444 = false;
+        }
         // Split screen: the first side's start makes the renderer for what either side needs.
         self.switch_for_stream(&self.split_renderer_settings(&settings));
         // Linux and macOS (unix): check whether the SDL_GPU renderer is available for requested stream features.
         #[cfg(unix)]
-        let packed_without_gpu = {
+        let (packed_without_gpu, kms_planes) = {
             // Straight to the display the GPU renderer could not be made: what needs it plays
             // without it and the start says so, instead of a refused stream.
             if kms::active()
@@ -919,7 +1014,14 @@ impl App {
                 ..settings.clone()
             };
             match full_chroma::gpu_check(&for_renderer, |need| self.gpu_missing(need)) {
-                Ok(left_out) => left_out,
+                Ok(true) => {
+                    // Explicit OpenGL leaves 4:4:4 out. Probe the plain stream that will run.
+                    (
+                        true,
+                        plain_planes(for_renderer, |s| kms_planned(s, self.renderer)),
+                    )
+                }
+                Ok(false) => (false, planes),
                 Err(advice) => {
                     let mode = stream::stream_mode(&settings, stream_display_of(self.window));
                     self.start_failed(
@@ -934,12 +1036,10 @@ impl App {
         };
         // Non-Unix platforms (Windows) use D3D11 directly rather than switching to SDL's GPU renderer.
         #[cfg(not(unix))]
-        let packed_without_gpu = false;
-        self.hdr_note = false;
+        let (packed_without_gpu, kms_planes) = (false, false);
+        self.hdr_note = None;
         let hdr_output = sdl::hdr_available(self.renderer)
-            || (settings.hdr
-                && kms_planned(&settings, self.renderer)
-                && kms_display_hdr(self.window));
+            || (settings.hdr && kms_planes && kms_display_hdr(self.window));
         // The window's HDR report can come a moment after it is shown. The start waits for it
         // over the next frames and comes back here (`network_launch`), so the launcher keeps
         // drawing and Cancel works; at the wait's end it goes on with what the window reports.
@@ -956,7 +1056,9 @@ impl App {
             return;
         }
         self.hdr_wait = None;
-        match handheld::hdr_stream(settings.hdr, hdr_output, handheld::gamescope()) {
+        let gamescope = handheld::gamescope();
+        let kms_auto = hdr_auto && kms::active();
+        match handheld::hdr_stream(settings.hdr, hdr_output, gamescope, kms_auto) {
             handheld::HdrStream::Refuse => {
                 let why = sdl::output_decision().and_then(Result::err).map_or(
                     "the compositor reports no HDR for this window",
@@ -964,6 +1066,8 @@ impl App {
                 );
                 eprintln!("nightjar: HDR asked for, refused: {why}");
                 let advice = match sdl::hdr_refusal(self.renderer) {
+                    // No desktop here to turn HDR on in.
+                    _ if kms::active() => kms_no_hdr(kms_renderer_work(&settings), kms_planes),
                     handheld::HdrRefusal::TurnHdrOn => {
                         tr("Turn HDR on for this display, then start the stream again.").to_owned()
                     }
@@ -980,7 +1084,13 @@ impl App {
                     )
                     .to_owned(),
                 };
-                self.launcher.message(tr("HDR output unavailable"), advice);
+                self.output_refused(
+                    (host_id, app_id, resume, kind),
+                    app.name.clone(),
+                    &settings,
+                    tr("HDR output unavailable"),
+                    &advice,
+                );
                 return;
             }
             handheld::HdrStream::SdrWithNote => {
@@ -989,7 +1099,12 @@ impl App {
                     .map_or("no HDR output", handheld::SdrReason::says);
                 eprintln!("nightjar: HDR asked for, streaming in SDR: {why}");
                 settings.hdr = false;
-                self.hdr_note = true;
+                self.hdr_note = Some(if gamescope {
+                    tr(HDR_OFF_NOTE).to_owned()
+                } else {
+                    let why = kms_no_hdr(kms_renderer_work(&settings), kms_planes);
+                    trf("HDR is off for this stream. {}", &[&why])
+                });
             }
             handheld::HdrStream::Hdr | handheld::HdrStream::Sdr => {}
         }
@@ -1044,8 +1159,13 @@ impl App {
                     let advice = self
                         .gpu_missing(strings::en("PyroWave"))
                         .map_or_else(|| format!("{reason}."), |why| format!("{reason}. {why}"));
-                    self.launcher
-                        .message(tr("PyroWave output unavailable"), advice);
+                    self.output_refused(
+                        (host_id, app_id, resume, kind),
+                        app.name.clone(),
+                        &settings,
+                        tr("PyroWave output unavailable"),
+                        &advice,
+                    );
                     return;
                 }
                 (Err(reason), config::PyroWaveDecoder::Gpu) => {
@@ -1053,19 +1173,24 @@ impl App {
                     let advice = match self.gpu_missing(strings::en("PyroWave")) {
                         Some(why) => format!("{reason}. {why}"),
                         None => trf(
-                            "{}. Switch the PyroWave decoder to CPU in the settings, or pick another codec.",
+                            "{}. Choose another Video codec. To keep PyroWave, set PyroWave decoder to CPU in Settings › Debug.",
                             &[&reason],
                         ),
                     };
-                    self.launcher
-                        .message(tr("PyroWave GPU decoding unavailable"), advice);
+                    self.output_refused(
+                        (host_id, app_id, resume, kind),
+                        app.name.clone(),
+                        &settings,
+                        tr("PyroWave GPU decoding unavailable"),
+                        &advice,
+                    );
                     return;
                 }
             }
         }
         // Before the launch: a stream that cannot have sharper colored text starts without it,
         // instead of launching the game and being refused in the handshake.
-        let refused_now = self.full_chroma_off == Some(host_id);
+        let refused_now = self.full_chroma_off == Some(ChromaRetry::HostRefused(host_id));
         let (hardware, size) = (self.hardware(&settings), (settings.width, settings.height));
         // It tries the codec's own 4:4:4 first: what this device decodes of it, and of the plain
         // formats, as a stream without packing has them. Offers follow what the decoder decodes
@@ -1074,10 +1199,10 @@ impl App {
         // Cancel and the deadline. Their results are kept per decoder and renderer device.
         let native = full_chroma::native_probe_settings(&settings);
         let color_wanted = stream::color_probe_formats(&native);
-        let color_key = probe_key(hardware, color_wanted, &native);
+        let color_key = (hardware, color_wanted, false);
         let color_asked = !packed_without_gpu && stream::probes_color(&native);
         let base_wanted = stream::base_probe_formats(&native);
-        let base_key = probe_key(hardware, base_wanted, &native);
+        let base_key = base_probe_key(hardware, base_wanted, kms_planes);
         let cached_color = self
             .color_probed
             .as_ref()
@@ -1176,16 +1301,41 @@ impl App {
             self.save_hosts();
         }
         // The restart after a refusal decided without full chroma; the next start is a new one.
-        if refused_now {
+        if refused_now || plain_retry {
             self.full_chroma_off = None;
         }
-        self.packed_note = chroma.note;
+        if !plain_retry {
+            self.packed_note = chroma.note;
+        }
         let packed_modes = chroma.modes;
         // If `full_chroma::decide` turned off packed 4:4:4 (for example, 1440p240 exceeding
         // decoder budget), re-evaluate renderer selection so macOS switches back from `"gpu"`
         // to `"metal"` and keeps zero-copy VideoToolbox (`macos_vt_direct`).
         if packed_modes == 0 && !settings.prefer_yuv444 {
             self.switch_for_stream(&self.split_renderer_settings(&settings));
+        }
+        let final_planes = kms_planned(&settings, self.renderer);
+        // Automatic can return to OpenGL after losing 4:4:4. A GPU probe cannot tell
+        // whether PRIME decodes HEVC on the final renderer, and conversely.
+        if !plain_retry
+            && packed_modes == 0
+            && plane_probe_changed(base_key, final_planes)
+            && kms::hevc_drm_prime()
+        {
+            let hardware = self.hardware(&settings);
+            let key = base_probe_key(hardware, base_wanted, final_planes);
+            self.full_chroma_off = Some(ChromaRetry::PlainProbe(host_id));
+            self.decoder_probe(
+                ProbeWork::ColorAndBase {
+                    color: None,
+                    base: Some((key, base_wanted)),
+                    device: self.probe_device(),
+                },
+                hardware,
+                (host_id, app_id, resume, kind),
+                app.name.clone(),
+            );
+            return;
         }
         // Packed full chroma checks its own formats (`stream::packed444::decode_all`, drawn and
         // read back on this thread) and offers the plain ones whatever the decoder check found.
@@ -1233,8 +1383,10 @@ impl App {
             app,
             listed,
             resume,
+            reconnecting: false,
             negotiated_packet_size: 0,
             join: kind == LaunchKind::JoinRunning,
+            joined: kind == LaunchKind::JoinRunning,
             small_stream_input_only: small,
             mic_only,
             settings: settings.clone(),
@@ -1244,7 +1396,7 @@ impl App {
             // Both decoders' device: D3D11VA's (`hardware`) and PyroWave's (`gpu_decoder`).
             device: media::DeviceRef::of_device(self.renderer_device()),
             dmabuf: self.dmabuf_import(),
-            kms_planes: kms_planned(&settings, self.renderer),
+            kms_planes: final_planes,
             metal_renderer: sdl::renderer_is(self.renderer, "metal"),
             gpu_renderer: sdl::renderer_is(self.renderer, "gpu"),
             gpu_decoder,
@@ -1268,7 +1420,7 @@ impl App {
                     .network
                     .kind(&self.launcher.profiles.home_wifi),
             ),
-            microphone_muted: false,
+            microphone_muted: self.kept.muted,
             recovery: None,
             video_shown: false,
             confirm_replace: false,
@@ -1367,7 +1519,7 @@ pub(crate) fn mic_only_app() -> nightjar_core::http::App {
     }
 }
 
-pub(crate) use crate::app_types::{ControllersFrom, controllers_line};
+pub(crate) use crate::app_types::{ControllersFrom, controllers_line, hdr_is_auto};
 #[cfg(test)]
 pub(crate) use crate::app_types::{ControllersOffNotice, controllers_notice};
 
@@ -1385,9 +1537,7 @@ pub(crate) fn unreadable_list(hosts: &Hosts, host: u64) -> &'static str {
 /// app list that first reported them. Other failures keep the context of the read.
 pub(crate) fn list_failure(reason: &str) -> String {
     let reason = tr(reason);
-    if reason == tr("This PC is not paired.")
-        || reason == tr("The PC presented a different certificate. Pair it again.")
-    {
+    if reason == tr("This PC is not paired.") || reason == tr(hosts::ANOTHER_PC_ANSWERS) {
         reason.to_owned()
     } else {
         trf("The app list could not be loaded. {}", &[&reason])

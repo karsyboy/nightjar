@@ -31,11 +31,12 @@ use std::time::{Duration, Instant};
 pub use audio::AUDIO_QUEUE_BOUND;
 pub use gauges::{AudioGauges, VideoGauges};
 pub use net::{is_nat64_with, is_on_link, is_private, ReceiveBuffer};
+pub(crate) use net::local_address_toward;
 pub use roam::{NetworkChange, NetworkHint, RoamingConfig};
 pub(crate) use shared::Shared;
 pub use video::{ChunkBatch, DECODE_UNIT_QUEUE_BOUND, VideoChunk};
 
-use shared::{io_code, HostWatch, Microphone, Parts};
+use shared::{lost_code, HostWatch, Microphone, Parts};
 use start::start;
 
 use crate::audio::AudioStats;
@@ -71,6 +72,9 @@ pub mod error {
     /// stopped or restarts; [`crate::host_loss`], Java's `CLIENT_ERROR_HOST_GONE`). Nothing
     /// reconnects on its own.
     pub const HOST_GONE: i32 = -108;
+    /// A start code: the PC answered the handshake, but with something this engine cannot use
+    /// (Java's `CLIENT_ERROR_UNUSABLE_ANSWER`). Not a timeout, so no firewall is to blame.
+    pub const UNUSABLE_ANSWER: i32 = nightjar_policy::connect_text::UNUSABLE_ANSWER;
     /// A failure without an OS error code.
     pub const FAILED: i32 = -1;
 }
@@ -175,7 +179,8 @@ pub struct SessionConfig {
     pub roaming: RoamingConfig,
     /// Frame Warp: the session counts input for it, asks a host that lists 0x5543 for its
     /// model, tags and HUD mask, and feeds them in. The app hands the same state to its
-    /// presenter.
+    /// presenter. Motion cover (0x5559) runs through it too, with Frame Warp or alone
+    /// ([`crate::frame_warp::FrameWarp::asking`]).
     pub frame_warp: Option<Arc<crate::frame_warp::FrameWarp>>,
     /// The host advertised `CursorShapeVersion` 2: cursor shape requests ask for up to 127
     /// pixels a side instead of the version 1 maximum of 96, and version 2 images carry the
@@ -316,6 +321,11 @@ pub trait AudioRenderer: Send {
     fn play(&mut self, packet: Option<&[u8]>);
     fn stop(&mut self) {}
     fn cleanup(&mut self) {}
+    /// Whether `stop` and `cleanup` may still run while the next stream plays: only for a renderer
+    /// that shares nothing with the next one. A sound output that hangs is then left behind.
+    fn can_be_left_behind(&self) -> bool {
+        false
+    }
 }
 
 /// Audio received and never played (Mute audio): the PC streams as it would, and no output is
@@ -848,11 +858,12 @@ impl Session {
         let _ = self.parts.teardown();
     }
 
-    /// Like [`Self::stop`], returning `true` when video threads stopped cleanly or `false` if a
+    /// Like [`Self::stop`], returning `true` when the media threads stopped cleanly or `false` if a
     /// wedged video thread was abandoned past the teardown deadline and may still hold the
-    /// decoder / GPU device.
+    /// decoder / GPU device. Returns only once the sound output is free for the next stream, however
+    /// long that takes: call it on a thread of its own.
     pub fn stop_checked(mut self) -> bool {
-        self.parts.teardown()
+        self.parts.teardown() || self.parts.outlast_audio()
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use super::super::ffmpeg::*;
 use super::super::*;
 use super::{decoder, notices};
-use crate::media::Received;
+use crate::media::{ASYNC_POLL_US, Received};
 
 /// A fake FFmpeg decoder. Synchronous, each frame's picture comes out at the first receive
 /// after its send; asynchronous, as FFmpeg's V4L2 M2M decoder: a frame's picture is ready
@@ -113,7 +113,10 @@ fn feed_frame(
         pts(number),
         wait_us,
         || u64::from(polls.get()) * ASYNC_POLL_US,
-        || polls.set(polls.get() + 1),
+        |left_us, _| {
+            assert_eq!(left_us, wait_us - u64::from(polls.get()) * ASYNC_POLL_US);
+            polls.set(polls.get() + 1);
+        },
         |picture| pictures.push(picture),
     );
     (fed, pictures, polls.get())
@@ -313,6 +316,21 @@ fn a_picture_takes_the_times_of_its_own_frame_and_drops_those_of_frames_without_
     let mut in_flight: VecDeque<_> = [u32::MAX - 1, u32::MAX, 0, 1].map(times).into();
     assert_eq!(take_in_flight(&mut in_flight, 0), Some(times(0)));
     assert_eq!(in_flight, [times(1)]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn late_prime_stream_refusal_leaves_an_independent_m2m_attempt() {
+    let (mut decoder, _) = decoder();
+    let backend = Hardware::V4l2m2m;
+    decoder.hardware = backend;
+    let format = nightjar_core::sdp::VIDEO_FORMAT_H265;
+    assert_eq!(decoder.after_refusal(Attempt::Prime, format), [backend]);
+    assert!(decoder.prime_refused);
+    assert!(decoder.refused.is_empty());
+    let m2m = Attempt::Backend(backend);
+    assert!(decoder.after_refusal(m2m, format).is_empty());
+    assert_eq!(decoder.refused, [(backend, format)]);
 }
 
 #[test]
@@ -619,6 +637,30 @@ fn pictures_the_presenter_cannot_show_from_software_end_the_stream_saying_why() 
     assert_eq!(shared.present_refused.load(Ordering::Relaxed), 0, "taken");
 }
 
+/// `Notice::DecoderFallback` keeps a badge on the picture and "SW decode" in the statistics for
+/// the rest of the stream, so only a software decoder may send it.
+#[test]
+fn only_a_software_decoder_that_takes_over_is_called_software_decoding() {
+    let gpu = std::ptr::dangling_mut::<c_void>();
+    for hardware in [
+        Hardware::Vaapi,
+        Hardware::Vulkan(gpu),
+        Hardware::D3d11(gpu),
+        Hardware::Cuda,
+        Hardware::V4l2m2m,
+    ] {
+        assert!(
+            matches!(taken_over(hardware, "now".into()), Notice::DecoderChanged(text) if text == "now"),
+            "{}",
+            hardware.label()
+        );
+    }
+    assert!(matches!(
+        taken_over(Hardware::None, "now".into()),
+        Notice::DecoderFallback(text) if text == "now"
+    ));
+}
+
 /// NVDEC pictures that go through memory after all, because CUDA's copy into the renderer's
 /// Vulkan images failed, are said in a toast once, on the frame that shows it.
 // Linux/macOS: fail_cuda_copy is only built on Unix targets.
@@ -647,7 +689,7 @@ fn a_failed_cuda_copy_is_said_once_in_a_toast() {
     decoder.decode_frame(&Frame::default());
     let said = notices(&shared);
     assert!(
-        matches!(said.as_slice(), [Notice::DecoderFallback(text)] if text == crate::strings::tr(CUDA_FALLBACK_TOAST)),
+        matches!(said.as_slice(), [Notice::DecoderChanged(text)] if text == crate::strings::tr(CUDA_FALLBACK_TOAST)),
         "{}",
         said.len()
     );

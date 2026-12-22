@@ -83,6 +83,11 @@ unsafe extern "C" fn select_format(
                 next = next.add(1);
             }
         }
+        #[cfg(target_os = "linux")]
+        if wanted.hardware == AV_PIX_FMT_DRM_PRIME {
+            // The request decoder refused the bitstream. Let the pipeline replace it.
+            wanted.software.set(true);
+        }
         AV_PIX_FMT_NONE
     }
 }
@@ -129,9 +134,9 @@ pub(super) enum SwDecoder {
 }
 
 impl SwDecoder {
-    pub(super) fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+    pub(super) fn send(&mut self, data: &[u8], pts: i64, owner: Option<&FrameBytes>) -> i32 {
         match self {
-            Self::Av1(sw) => sw.send(data, pts),
+            Self::Av1(sw) => sw.send(data, pts, owner),
             Self::Hevc(sw) => sw.send(data, pts),
             Self::H264(sw) => sw.send(data, pts),
         }
@@ -153,9 +158,9 @@ impl SwDecoder {
         }
     }
 
-    /// Marks the end of the input, so held pictures drain out of `receive`: libde265's and
-    /// openh264's end-of-stream flushes. rav1d has no end-of-input marker (its held pictures
-    /// already come out of `receive`'s drain), so the AV1 floor does nothing here.
+    /// Marks the end of the input, so held pictures drain out of `receive`: libde265's
+    /// end-of-stream flush. rav1d has no end-of-input marker (its held pictures already come out
+    /// of `receive`'s drain) and openh264 holds no picture after a send, so both do nothing here.
     pub(super) fn finish(&mut self) {
         match self {
             Self::Av1(_) => {}
@@ -230,6 +235,8 @@ pub struct VideoDecoder {
     /// said so.
     pub(super) refused: bool,
     pub(super) told: bool,
+    /// The V4L2 M2M decoder's device, once known (picture_wait.rs).
+    pub(super) device: Option<i32>,
     /// Separate `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` decode device bridged to SDL3's renderer via
     /// NT-handle shared textures and monitored `ID3D11Fence`s. None when decoding in software,
     /// running a probe-only device, or falling back to SDL3's shared renderer device.
@@ -343,6 +350,12 @@ fn open_default_device(context: &mut AVCodecContext, kind: AVHWDeviceType) -> Re
     if status < 0 { Err(format!("no device: {}", error(status))) } else { Ok(()) }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn prime_candidate(codec: Codec, pictures: Pictures, hardware: Hardware, planes: bool) -> bool {
+    planes && hardware == Hardware::V4l2m2m && codec == Codec::Hevc
+        && !pictures.ten_bit && !pictures.chroma444 && !pictures.packed
+}
+
 impl VideoDecoder {
     /// Opens the first backend of `hardware.order()` that opens, logging each that does not
     /// (`failed`); the error names every one.
@@ -364,7 +377,32 @@ impl VideoDecoder {
         require_hardware: bool,
         failed: impl FnMut(Hardware, &str),
     ) -> Result<Self, String> {
-        first_opened(order, |backend| Self::open_for(codec, pictures, backend, 1, require_hardware), failed)
+        Self::open_stream(codec, pictures, order, require_hardware, false, failed)
+    }
+
+    /// The KMS stream and its decode probe can try Pi FFmpeg's request decoder at the
+    /// V4L2 slot. A build or device without it keeps the normal M2M attempt in that slot.
+    pub(crate) fn open_stream(
+        codec: Codec,
+        pictures: Pictures,
+        order: Vec<Hardware>,
+        require_hardware: bool,
+        kms_planes: bool,
+        failed: impl FnMut(Hardware, &str),
+    ) -> Result<Self, String> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = kms_planes;
+        first_opened(order, |backend| {
+            #[cfg(target_os = "linux")]
+            if prime_candidate(codec, pictures, backend, kms_planes) && crate::kms::hevc_drm_prime()
+            {
+                match Self::open_backend(codec, pictures, backend, 1, true, true) {
+                    Ok(video) => return Ok(video),
+                    Err(why) => eprintln!("nightjar: HEVC DRM PRIME unavailable ({why}), trying V4L2 M2M"),
+                }
+            }
+            Self::open_for(codec, pictures, backend, 1, require_hardware)
+        }, failed)
     }
 
     pub fn open(
@@ -384,13 +422,29 @@ impl VideoDecoder {
         threads: i32,
         require_hardware: bool,
     ) -> Result<Self, String> {
+        Self::open_backend(codec, pictures, hardware, threads, require_hardware, false)
+    }
+
+    fn open_backend(
+        codec: Codec,
+        pictures: Pictures,
+        hardware: Hardware,
+        threads: i32,
+        require_hardware: bool,
+        prime: bool,
+    ) -> Result<Self, String> {
         unsafe {
             let id = match codec {
                 Codec::H264 => AV_CODEC_ID_H264,
                 Codec::Hevc => AV_CODEC_ID_HEVC,
                 Codec::Av1 => AV_CODEC_ID_AV1,
             };
-            let mut found = if hardware == Hardware::V4l2m2m {
+            // Look up the patched format by name so stock FFmpeg headers work too.
+            #[cfg(target_os = "linux")]
+            if prime && crate::dmabuf::sand_format().is_none() {
+                return Err("this FFmpeg lacks Raspberry Pi SAND support".into());
+            }
+            let mut found = if hardware == Hardware::V4l2m2m && !prime {
                 // The V4L2 M2M decoders are decoders of their own, not hwaccels of FFmpeg's.
                 let name = match codec {
                     Codec::H264 => c"h264_v4l2m2m",
@@ -466,6 +520,7 @@ impl VideoDecoder {
                 sw: None,
                 frames: std::sync::Arc::new(FramePool::new()),
                 refused: false,
+                device: None,
                 told: false,
                 #[cfg(windows)]
                 d3d11_bridge: None,
@@ -489,6 +544,8 @@ impl VideoDecoder {
                 Hardware::Vulkan(_) => Some(AV_HWDEVICE_TYPE_VULKAN),
                 Hardware::Cuda => Some(AV_HWDEVICE_TYPE_CUDA),
                 Hardware::Auto(..) => return Err("the hardware order is not a backend of its own".into()),
+                #[cfg(target_os = "linux")]
+                Hardware::V4l2m2m if prime => Some(AV_HWDEVICE_TYPE_DRM),
                 Hardware::None | Hardware::V4l2m2m => None,
             };
             if let Some(kind) = device_type {
@@ -536,6 +593,14 @@ impl VideoDecoder {
                             video.vaapi_on_renderer = Ok(());
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    Hardware::V4l2m2m if prime => {
+                        if video._format.hardware != AV_PIX_FMT_DRM_PRIME {
+                            return Err("HEVC DRM device does not export PRIME frames".into());
+                        }
+                        open_default_device(context, kind)?;
+                        video.name.push_str("_drm_prime");
+                    }
                     Hardware::Vaapi | Hardware::Cuda => open_default_device(context, kind)?,
                     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
                     Hardware::VideoToolbox => open_default_device(context, kind)?,
@@ -577,15 +642,21 @@ impl VideoDecoder {
             if video.name == "libdav1d" {
                 av_dict_set(&mut options, c"max_frame_delay".as_ptr(), c"1".as_ptr(), 0);
             }
-            let v4l2_size = v4l2_open_size(hardware, pictures);
+            let v4l2_size = if prime { None } else { v4l2_open_size(hardware, pictures) };
             if let Some((width, height)) = v4l2_size {
                 context.width = width;
                 context.height = height;
                 context.coded_width = width;
                 context.coded_height = height;
             }
+            #[cfg(target_os = "linux")]
+            let devices = video.asynchronous().then(super::picture_wait::open_devices);
             let status = avcodec_open2(video.context, found, &mut options);
             av_dict_free(&mut options);
+            #[cfg(target_os = "linux")]
+            if status >= 0 && let Some(before) = devices {
+                video.find_device(&before);
+            }
             if status < 0 {
                 // The software rung (AV1, HEVC and H.264 floors) FFmpeg cannot open its
                 // decoder for: rav1d/libde265/openh264 decodes the stream instead, under its
@@ -748,6 +819,7 @@ impl VideoDecoder {
             sw: Some(sw),
             frames,
             refused: false,
+            device: None,
             told: false,
             #[cfg(windows)]
             d3d11_bridge: None,
@@ -856,10 +928,18 @@ impl VideoDecoder {
             if self.name == "libdav1d" {
                 av_dict_set(&mut options, c"max_frame_delay".as_ptr(), c"1".as_ptr(), 0);
             }
+            // The device closed with the last context.
+            self.device = None;
+            #[cfg(target_os = "linux")]
+            let devices = self.asynchronous().then(super::picture_wait::open_devices);
             let status = avcodec_open2(self.context, self.found, &mut options);
             av_dict_free(&mut options);
             if status < 0 {
                 return Err(format!("Opening the decoder again: {}", error(status)));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(before) = devices {
+                self.find_device(&before);
             }
             Ok(())
         }

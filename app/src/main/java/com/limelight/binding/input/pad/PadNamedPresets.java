@@ -1,3 +1,4 @@
+/** Named touch layouts, their bindings and local version history. */
 package com.limelight.binding.input.pad;
 
 import android.content.Context;
@@ -106,11 +107,32 @@ public final class PadNamedPresets {
                 || key.startsWith(PAD_GAME_PRESET_PREFIX));
     }
 
+    /** Whether {@code key} holds a layout or a preset of one game, for every controller or for one model. */
+    static boolean ofGame(String key, String gameKey) {
+        return key.equals(PadLayoutKeys.key(true, gameKey)) || key.equals(PadLayoutKeys.key(false, gameKey))
+                || key.equals(PadLayoutKeys.legacyKey(gameKey)) || key.equals(gamePresetKey(gameKey))
+                || key.startsWith(padGamePresetKey(gameKey, ""))
+                || key.startsWith(PadControllerLayouts.key(true, "", gameKey))
+                || key.startsWith(PadControllerLayouts.key(false, "", gameKey));
+    }
+
+    /** {@link com.limelight.binding.input.TouchLayout#savedKey} for the on-screen controller. */
+    public static String savedGameKey(Context context, String hostUuid, String appUuid, String stableId, int appId) {
+        java.util.Set<String> keys = store(context).getAll().keySet();
+        return com.limelight.binding.input.TouchLayout.savedKey(hostUuid, appUuid, stableId, appId, game -> {
+            for (String key : keys) if (ofGame(key, game)) return true;
+            return false;
+        });
+    }
+
+    public static SharedPreferences store(Context context) {
+        return context.getSharedPreferences(ModernController.PREFS, Context.MODE_PRIVATE);
+    }
+
     /** Convenience check using the app's {@code osc_modern} store. */
     public static boolean hasAny(Context context) {
         if (context == null) return false;
-        SharedPreferences store = context.getSharedPreferences(ModernController.PREFS, Context.MODE_PRIVATE);
-        return !list(store).isEmpty();
+        return !list(store(context)).isEmpty();
     }
 
     /** Creates a new named preset from {@code layout} for the active orientation and returns its {@link Entry}. */
@@ -257,8 +279,12 @@ public final class PadNamedPresets {
     /** Returns all saved presets sorted case-insensitively by name. */
     public static List<Entry> list(SharedPreferences store) {
         if (store == null) return Collections.emptyList();
+        return listSnapshot(store.getAll());
+    }
+
+    /** Lets export read metadata and exact orientations from the same snapshot. */
+    public static List<Entry> listSnapshot(Map<String, ?> all) {
         List<Entry> entries = new ArrayList<>();
-        Map<String, ?> all = store.getAll();
         for (Map.Entry<String, ?> item : all.entrySet()) {
             String key = item.getKey();
             if (key == null || !key.startsWith(META_PREFIX)) continue;
@@ -615,7 +641,7 @@ public final class PadNamedPresets {
         return new Version(index, savedAt, "L".equals(orient), serialized);
     }
 
-    private static String formatMeta(long updatedAtMs, String name) {
+    public static String formatMeta(long updatedAtMs, String name) {
         return updatedAtMs + "|" + name;
     }
 

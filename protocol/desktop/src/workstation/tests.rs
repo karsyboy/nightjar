@@ -308,6 +308,106 @@ fn offers_workstation_control_and_status_gate_preserve_truthful_placeholder() {
 }
 
 #[test]
+fn idle_overview_start_dispatches_once_and_shows_host_refusal() {
+    use crate::app::drain_work_intents;
+    use crate::ui::{Screen, View, work::overview::ACTION_START_ID};
+
+    let (mut hosts, id, _) = setup_host(true);
+    let mut coord = WorkCoordinator::new();
+    let mut launcher = test_launcher();
+    let mut status = work_status(WorkPhase::Ended, true);
+    status.generation = 0;
+    status.displays = 0;
+    status.caller.approval_required = true;
+    coord.handle_event(
+        id,
+        WorkstationEvent::Status(Ok(status)),
+        &mut launcher,
+        &mut hosts,
+    );
+
+    // Restore Work without a runtime, then click the actual Overview button.
+    let mut view = hosts.ui_view();
+    view.list[0].record.last_home_work = true;
+    launcher.go(Screen::Apps(id));
+    let display = launcher.display;
+    let ctx = egui::Context::default();
+    crate::theme::own_palette();
+    crate::theme::apply(&ctx);
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            launcher.ui(
+                ui,
+                View {
+                    hosts: &view,
+                    pads: &Default::default(),
+                    connecting: None,
+                    waking: None,
+                },
+            );
+        });
+        output.textures_delta.clear();
+        drain_work_intents(&mut coord, &mut launcher, &mut hosts, || display)
+    };
+    assert!(!frame(vec![]));
+    assert!(!frame(vec![]));
+    let pos = ctx
+        .read_response(egui::Id::unique(ACTION_START_ID))
+        .unwrap()
+        .rect
+        .center();
+    let click = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    assert!(!frame(vec![egui::Event::PointerMoved(pos), click(true)]));
+    assert!(
+        frame(vec![click(false)]),
+        "Start must dispatch without a live session"
+    );
+    assert!(!frame(vec![]));
+
+    let requests = &coord.hosts[&id].pending_session_requests;
+    assert_eq!(requests.len(), 1);
+    let (&request_id, pending) = requests.iter().next().unwrap();
+    assert_eq!(pending.action, SessionAction::Start {});
+    assert_eq!(
+        (pending.expected_generation, pending.expected_revision),
+        (0, 3)
+    );
+    assert!(!coord.has_active_session());
+
+    let message = "Approve this device on the PC first.";
+    coord.handle_event(
+        id,
+        WorkstationEvent::Session {
+            request_id,
+            action: SessionAction::Start {},
+            result: Ok(SessionReply::Refused {
+                request_id,
+                reason: RefusalReason::ApprovalRequired,
+                message: message.into(),
+            }),
+        },
+        &mut launcher,
+        &mut hosts,
+    );
+    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    assert_eq!(work.status_notice.as_deref(), Some(message));
+    assert!(!coord.has_active_session());
+}
+
+#[test]
 fn coordinator_handles_refusal_error_ticket_and_disconnect_truthfully() {
     let (mut hosts, id, _) = setup_host(true);
     let mut coord = WorkCoordinator::new();
@@ -610,6 +710,72 @@ fn coordinator_incoming_handoff_ticket_attaches_fresh_controller() {
             .status_notice,
         None
     );
+
+    server.close();
+}
+
+#[test]
+fn work_windows_take_the_key_settings_of_their_pc() {
+    use nightjar_desktop_config::config::WorkShortcutMode as ConfigMode;
+    use nightjar_desktop_media::workstation::input::WorkShortcutMode as MediaMode;
+
+    const KEYS: [&str; 2] = ["swap_macos_modifiers", "work_shortcut_mode"];
+    let own = |swap_macos_modifiers, work_shortcut_mode| {
+        let mut own = crate::config::Overrides::default();
+        own.capture(
+            &crate::config::Settings {
+                swap_macos_modifiers,
+                work_shortcut_mode,
+                ..Default::default()
+            },
+            &KEYS,
+        );
+        Some(own)
+    };
+    let (mut hosts, id, identity) = setup_host(true);
+    let mut coord = WorkCoordinator::new();
+    let mut launcher = test_launcher();
+    assert!(!launcher.settings.swap_macos_modifiers);
+    assert!(!work_input_settings(&launcher, &hosts, id).swap_macos_modifiers);
+    hosts.get_mut(id).unwrap().record.settings = own(true, ConfigMode::Remote);
+    assert!(work_input_settings(&launcher, &hosts, id).swap_macos_modifiers);
+
+    push_status(
+        &mut coord,
+        &mut launcher,
+        &mut hosts,
+        id,
+        WorkPhase::Active,
+        true,
+    );
+    let mut server = PassiveLoopbackServer::spawn(&identity, "own_keys_tok", 7);
+    let ticket = control_ticket("own_keys_tok", 7, "apps", server.port());
+    deliver_ticket(
+        &mut coord,
+        &mut launcher,
+        &mut hosts,
+        id,
+        1,
+        SessionAction::Start {},
+        ticket,
+    );
+    server.wait_accepted();
+    assert!(coord.has_active_session());
+    assert_eq!(coord.shortcut_mode, MediaMode::Remote);
+
+    // The PC's own value counts over the main one, on every turn and not only at the start.
+    launcher.settings.swap_macos_modifiers = true;
+    hosts.get_mut(id).unwrap().record.settings = own(false, ConfigMode::Local);
+    let client_display = ClientDisplay {
+        width: 1920,
+        height: 1080,
+        refresh_millihz: 60_000,
+        hdr: false,
+    };
+    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+    let _ = coord.poll_runtime_with_launcher(&mut launcher);
+    assert_eq!(coord.shortcut_mode, MediaMode::Local);
+    assert!(!work_input_settings(&launcher, &hosts, id).swap_macos_modifiers);
 
     server.close();
 }
@@ -1952,7 +2118,6 @@ fn b2_b3_attachment_replacement_resets_confirmations_blocks_stale_dialog_and_dis
 fn b5_overlapping_switches_empty_or_unresolved_drift_and_authoritative_runtime_viewer_sync() {
     use nightjar_core::http::native_api::workstation::{ViewerEntry, Viewers};
     use nightjar_desktop_ui::ui::work::WorkMember;
-    use std::time::Duration;
 
     let (mut hosts, id, identity) = setup_host(true);
     let mut coord = WorkCoordinator::new();
@@ -1967,19 +2132,10 @@ fn b5_overlapping_switches_empty_or_unresolved_drift_and_authoritative_runtime_v
         &mut hosts,
     );
 
-    let server = bind_loopback(&identity);
-    let port = server.port();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let server_thread = std::thread::spawn(move || {
-        let mut tr = server
-            .accept_transport("b5_sync_tok", 7, Duration::from_secs(5))
-            .unwrap();
-        let _ = done_rx.recv();
-        tr.close();
-    });
+    let mut server = PassiveLoopbackServer::spawn(&identity, "b5_sync_tok", 7);
 
     // Initial `"apps"` attachment initializes BOTH WorkHostState and Runtime windows to AppWindows!
-    let ticket = control_ticket("b5_sync_tok", 7, "apps", port);
+    let ticket = control_ticket("b5_sync_tok", 7, "apps", server.port());
     deliver_ticket(
         &mut coord,
         &mut launcher,
@@ -1989,6 +2145,7 @@ fn b5_overlapping_switches_empty_or_unresolved_drift_and_authoritative_runtime_v
         SessionAction::Start {},
         ticket,
     );
+    server.wait_accepted();
     assert_eq!(
         hosts
             .get(id)
@@ -2164,9 +2321,8 @@ fn b5_overlapping_switches_empty_or_unresolved_drift_and_authoritative_runtime_v
     assert!(work_after.viewers.is_empty());
     assert_eq!(work_after.presentation, PresentationMode::Desktop);
 
-    let _ = done_tx.send(());
     coord.shutdown();
-    server_thread.join().unwrap();
+    server.close();
 }
 
 #[test]

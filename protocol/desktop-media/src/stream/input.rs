@@ -1,12 +1,36 @@
 //! Keyboard, mouse, touch and controller events while streaming.
 
 use super::*;
+use nightjar_core::input::queue::{InputKind, LATE_INPUT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyInput {
     pub(super) code: u16,
     pub(super) modifiers: u8,
     pub(super) flags: u8,
+}
+
+/// What a player did with an event, and its age, when it waited long enough to be felt: for the
+/// log a problem report carries. An event without a time of its own has none.
+pub(super) fn late_event(
+    kind: SDL_EventType,
+    at_ns: u64,
+    now_ns: u64,
+) -> Option<(InputKind, Duration)> {
+    let kind = match kind {
+        SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => InputKind::Key,
+        SDL_EVENT_TEXT_INPUT => InputKind::Text,
+        SDL_EVENT_MOUSE_MOTION => InputKind::MouseMove,
+        SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => InputKind::MouseButton,
+        SDL_EVENT_MOUSE_WHEEL => InputKind::Wheel,
+        SDL_EVENT_GAMEPAD_AXIS_MOTION
+        | SDL_EVENT_GAMEPAD_BUTTON_DOWN
+        | SDL_EVENT_GAMEPAD_BUTTON_UP => InputKind::Controller,
+        SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_MOTION => InputKind::Touch,
+        _ => return None,
+    };
+    let age = Duration::from_nanos(now_ns.saturating_sub(at_ns));
+    (at_ns != 0 && age >= LATE_INPUT).then_some((kind, age))
 }
 
 /// Swaps macOS Command (`LGUI`/`RGUI`) and Option (`LALT`/`RALT`) scancodes and held modifier
@@ -205,6 +229,7 @@ impl Streaming {
     pub(super) fn direct_rules(&self, window: *mut SDL_Window) -> direct_motion::Rules {
         // SAFETY: a live window.
         let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        let pads_focused = crate::handheld::overlay::controllers_here(focused);
         // A microphone-only session sends the PC no input at all.
         let held = self.split_input_held();
         let ours = self.captured
@@ -219,11 +244,20 @@ impl Streaming {
                 right_alt_as_meta: self.settings.right_alt_as_meta,
                 swap_macos_modifiers: self.swap_macos_modifiers(),
             }),
-            clicks: (ours && !self.absolute && !self.agent_banner_pointer_active).then_some(
-                direct_motion::ClickRules {
+            clicks: if !ours || self.agent_banner_pointer_active {
+                None
+            } else if self.absolute {
+                self.direct_pointer(window)
+                    .map(|map| direct_motion::ClickRules {
+                        nav_buttons: self.settings.mouse_nav_buttons,
+                        pointer: Some(map),
+                    })
+            } else {
+                Some(direct_motion::ClickRules {
                     nav_buttons: self.settings.mouse_nav_buttons,
-                },
-            ),
+                    pointer: None,
+                })
+            },
             // The launch curtain's A and B are the main loop's (`curtain_press`).
             pads: !self.menu_visible
                 && !held
@@ -231,9 +265,34 @@ impl Streaming {
                 && self.facts.role != AppRole::RemoteMonitor
                 && self.settings.controllers
                 && !self.plan.mic_only
-                && (focused || self.settings.background_controllers),
-            pads_local_actions: local_controller_action_allowed(focused),
+                && (pads_focused || self.settings.background_controllers),
+            pads_local_actions: local_controller_action_allowed(pads_focused),
         }
+    }
+
+    /// Desktop pointer mode: the map the input filter sends the pointer's positions with during a
+    /// present, for a captured, focused stream. None while the main loop would do more with a move
+    /// or a click than send it: something of ours can be under the pointer, a warp's own motion is
+    /// still to come, or the next motion switches automatic mouse mode to relative input.
+    fn direct_pointer(&self, window: *mut SDL_Window) -> Option<mouse_mode::PointerMap> {
+        let ours_under_it = self.curtain_down()
+            || self.interactive_hud_visible()
+            || self.radial_wheel_visible
+            || self.floating_button_enabled();
+        let auto_acts = self.mouse_auto.as_ref().is_some_and(|auto| {
+            auto.warp_echo.is_some() || auto.policy.awaiting_relative(recovery::now_ms())
+        });
+        // iOS reads clicks for its text fields as well.
+        if cfg!(target_os = "ios")
+            || ours_under_it
+            || auto_acts
+            || !self.direct_motion.sc26_pending_warps().is_empty()
+        {
+            return None;
+        }
+        // SAFETY: a live window.
+        let renderer = unsafe { SDL_GetRenderer(window) };
+        (!renderer.is_null()).then(|| self.pointer_map(window, renderer))
     }
 
     /// Syncs direct Steam Deck HID emission with stream input rules and Quick Suspend state,
@@ -276,9 +335,26 @@ impl Streaming {
         renderer: *mut SDL_Renderer,
         pads: &mut Gamepads,
     ) {
+        // SAFETY: every event starts with its type and timestamp, on SDL's clock.
+        let (kind, at, now) = unsafe {
+            (
+                SDL_EventType(event.r#type),
+                event.common.timestamp,
+                SDL_GetTicksNS(),
+            )
+        };
+        if let Some((kind, age)) = late_event(kind, at, now) {
+            self.session.input(|q| q.note_arrival(kind, age));
+        }
         self.handle_event(event, window, renderer, pads);
         // Automatic mouse mode: motion queued behind this click as relative input started.
         self.motion_after_click(event);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn follows_pointer(&self) -> bool {
+        // Legacy Duo also needs a tap to confirm a notice without geometry.
+        self.facts.text_input && self.settings.keyboard_follows_text_fields
     }
 
     fn handle_event(
@@ -328,6 +404,13 @@ impl Streaming {
                     self.note_render_device_lost(reason.into());
                 }
                 SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
+                    #[cfg(target_os = "ios")]
+                    {
+                        // Rotation can swap the edges without changing the physical panel.
+                        self.mobile.last_video_rect = None;
+                        self.text_field.cancel_tap();
+                        self.needs_redraw = true;
+                    }
                     #[cfg(any(windows, target_os = "linux"))]
                     {
                         self.last_output_size = (0, 0);
@@ -361,16 +444,9 @@ impl Streaming {
                     #[cfg(target_os = "macos")]
                     self.direct_motion.set_mac_system_keys(window, false);
                     self.focused = false;
-                    self.guide_menu = false;
                     self.audio_follows_focus(false);
                     self.raise_all_keys_with_pad_mask(pads.active_mask());
-                    if !self.settings.background_controllers {
-                        pads.stop_rumble();
-                        self.session.input(|q| pads.release(q));
-                    } else {
-                        pads.clear_local_chords(self.curtain_down());
-                    }
-                    self.guide_waiting = pads.guide_waiting();
+                    self.controllers_lost(pads);
                     if self.captured {
                         self.set_capture(window, false);
                         self.captured = true; // recapture on focus
@@ -401,7 +477,9 @@ impl Streaming {
                     if !self.captured && !crate::handheld::gamescope() && !SDL_CursorVisible() {
                         SDL_ShowCursor();
                     }
-                    if !pointer_goes_out(self.captured, self.focused) {
+                    // The filter sent a marked one (`direct_motion`): its position is out already.
+                    if !pointer_goes_out(self.captured, self.focused) || direct_motion::sent(event)
+                    {
                         return;
                     }
                     if self.absolute {
@@ -409,7 +487,7 @@ impl Streaming {
                         if self.drop_warp_echo(m.x, m.y) {
                             return;
                         }
-                        self.direct_motion.note_human_input();
+                        self.direct_motion.note_human_motion();
                         // The PC hid, locked or keeps re-centring its cursor: relative input
                         // starts before this motion goes, and it goes as relative motion, with
                         // what SDL had queued (relative mode flushes that).
@@ -417,9 +495,14 @@ impl Streaming {
                             self.switch_on_motion(window, (m.xrel, m.yrel));
                             return;
                         }
-                        self.absolute_position(m.x, m.y, window, renderer);
+                        let map = self.pointer_map(window, renderer);
+                        #[cfg(target_os = "ios")]
+                        if self.follows_pointer() {
+                            self.text_field.mouse(kind, m.which, m.x, m.y, &map);
+                        }
+                        self.send_absolute_position(map.reference(m.x, m.y));
                     } else {
-                        self.direct_motion.note_human_input();
+                        self.direct_motion.note_human_motion();
                         self.direct_motion
                             .send(m.xrel, m.yrel, self.settings.mouse_speed);
                     }
@@ -430,6 +513,19 @@ impl Streaming {
                         if let Some(button) =
                             mouse_button_code(b.button, self.settings.mouse_nav_buttons)
                         {
+                            #[cfg(target_os = "ios")]
+                            if button == mouse_button::LEFT
+                                && self.captured
+                                && self.focused
+                                && self.follows_pointer()
+                            {
+                                // The filter already sent this captured click to the PC.
+                                self.text_field.relative_mouse(
+                                    kind,
+                                    b.which,
+                                    direct_motion::click_motion(event, self.direct_motion.counts()),
+                                );
+                            }
                             reconcile_sent_press(
                                 &mut self.mouse_down,
                                 button,
@@ -485,6 +581,26 @@ impl Streaming {
                     ) {
                         return;
                     }
+                    #[cfg(target_os = "ios")]
+                    if button == mouse_button::LEFT && self.follows_pointer() {
+                        if self.absolute {
+                            let map = self.pointer_map(window, renderer);
+                            self.text_field.mouse(kind, b.which, b.x, b.y, &map);
+                            if b.down
+                                && text_field::request(true, &self.plan.info.capabilities)
+                                    .field_rect
+                            {
+                                // The picture can pan under a stationary pointer.
+                                self.send_absolute_position(map.reference(b.x, b.y));
+                            }
+                        } else {
+                            self.text_field.relative_mouse(
+                                kind,
+                                b.which,
+                                direct_motion::click_motion(event, self.direct_motion.counts()),
+                            );
+                        }
+                    }
                     if b.down {
                         self.mouse_down.insert(button);
                     } else {
@@ -513,6 +629,14 @@ impl Streaming {
                         return;
                     }
                     let f = event.tfinger;
+                    #[cfg(target_os = "ios")]
+                    // The native mouse and supported pens have their own input
+                    // paths. SDL's synthetic copies would generate a second click.
+                    if f.touchID == SDL_MOUSE_TOUCHID
+                        || (f.touchID == SDL_PEN_TOUCHID && self.facts.touch)
+                    {
+                        return;
+                    }
                     let mut fallback = None;
                     let mut flipped_touch = None;
                     // Ignore indirect touch devices (e.g. macOS Force Touch trackpads); only direct
@@ -605,11 +729,6 @@ impl Streaming {
                             }
                         }
 
-                        // A tap on the virtual controller never asks for the PC's keyboard.
-                        if crate::ios_bridge::known_foldable() {
-                            self.text_field.finger(kind, f.fingerID.0, f.x, f.y);
-                        }
-
                         // 2. Mobile 6-mode touch engine (Trackpad, Touchpad, Direct, LocalCursor, MultiTouch, Off).
                         let touch_cfg = super::mobile_runtime::MobileRuntime::touch_config(
                             &self.settings,
@@ -632,6 +751,13 @@ impl Streaming {
                             flipped_touch = Some(self.mobile.flipped_touch(vp, f.x, f.y));
                         }
                         let (fx, fy) = flipped_touch.unwrap_or((f.x, f.y));
+                        #[cfg(target_os = "ios")]
+                        if kind == SDL_EVENT_FINGER_DOWN
+                            && self.facts.text_input
+                            && self.settings.keyboard_follows_text_fields
+                        {
+                            self.text_field.finger_down((fx, fy), vp, touch_cfg.mode);
+                        }
                         let now_ms = self.started.elapsed().as_millis() as u64;
                         let mut actions = std::mem::take(&mut self.mobile.touch_actions_scratch);
                         actions.clear();
@@ -654,17 +780,30 @@ impl Streaming {
                                 vp,
                                 &mut actions,
                             ),
-                            _ => self.mobile.touch_sm.finger_up(
-                                f.fingerID.0,
-                                fx,
-                                fy,
-                                now_ms,
-                                kind == SDL_EVENT_FINGER_CANCELED,
-                                &touch_cfg,
-                                &mut actions,
-                            ),
+                            _ => {
+                                let _single_tap = self.mobile.touch_sm.finger_up(
+                                    f.fingerID.0,
+                                    fx,
+                                    fy,
+                                    now_ms,
+                                    kind == SDL_EVENT_FINGER_CANCELED,
+                                    &touch_cfg,
+                                    &mut actions,
+                                );
+                                #[cfg(target_os = "ios")]
+                                self.text_field.finger_up(_single_tap);
+                            }
                         }
                         if !actions.is_empty() {
+                            #[cfg(target_os = "ios")]
+                            {
+                                self.mobile.map_direct_touch(
+                                    &touch_cfg,
+                                    vp,
+                                    (fx, fy),
+                                    &mut actions,
+                                );
+                            }
                             let ref_w = (self.facts.width.clamp(1, i32::from(i16::MAX))) as i16;
                             let ref_h = (self.facts.height.clamp(1, i32::from(i16::MAX))) as i16;
                             let mobile = &mut self.mobile;
@@ -732,6 +871,15 @@ impl Streaming {
                         let mut area = (0, 0);
                         SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
                         let picture = self.picture_size(area);
+                        #[cfg(target_os = "ios")]
+                        let rect = self.mobile.video_rect(
+                            picture,
+                            area,
+                            density.clamp(1.0, 4.0),
+                            self.mobile.safe_insets_for(window),
+                            &self.settings,
+                        );
+                        #[cfg(not(target_os = "ios"))]
                         let rect = viewport(
                             picture,
                             area,
@@ -740,14 +888,18 @@ impl Streaming {
                         );
                         (rect, area)
                     });
-                    if self.settings.flip_screen
+                    let mut flipped;
+                    let event = if self.settings.flip_screen
                         && cfg!(target_os = "ios")
                         && kind != SDL_EVENT_PEN_PROXIMITY_OUT
                     {
                         let (mut win_w, mut win_h) = (0, 0);
                         SDL_GetWindowSize(window, &mut win_w, &mut win_h);
-                        let (wf, hf) = (win_w.max(1) as f32, win_h.max(1) as f32);
-                        let mut flipped = *event;
+                        let wf =
+                            (2.0 * rect.x + rect.w) * win_w.max(1) as f32 / area.0.max(1) as f32;
+                        let hf =
+                            (2.0 * rect.y + rect.h) * win_h.max(1) as f32 / area.1.max(1) as f32;
+                        flipped = *event;
                         match kind {
                             SDL_EVENT_PEN_MOTION => {
                                 flipped.pmotion.x = wf - flipped.pmotion.x;
@@ -767,12 +919,31 @@ impl Streaming {
                             }
                             _ => {}
                         }
-                        self.session
-                            .input(|q| self.touch.handle(&flipped, rect, area, density, q));
+                        &flipped
                     } else {
-                        self.session
-                            .input(|q| self.touch.handle(event, rect, area, density, q));
+                        event
+                    };
+                    #[cfg(target_os = "ios")]
+                    if self.follows_pointer() {
+                        let pen = match kind {
+                            SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => {
+                                let p = event.ptouch;
+                                Some((p.which, p.x, p.y))
+                            }
+                            SDL_EVENT_PEN_MOTION => {
+                                let p = event.pmotion;
+                                Some((p.which, p.x, p.y))
+                            }
+                            SDL_EVENT_PEN_PROXIMITY_OUT => Some((event.pproximity.which, 0.0, 0.0)),
+                            _ => None,
+                        };
+                        if let Some((id, x, y)) = pen {
+                            self.text_field
+                                .pen(kind, id, (x * density, y * density), rect, area);
+                        }
                     }
+                    self.session
+                        .input(|q| self.touch.handle(event, rect, area, density, q));
                 }
                 SDL_EVENT_GAMEPAD_ADDED => {
                     if let Err(why) = pads.added(event.gdevice.which) {
@@ -844,11 +1015,12 @@ impl Streaming {
                     // A controller event the input filter applied while the loop waited in the
                     // present: only its action is left.
                     let acted = direct_motion::acted(event);
-                    let focused = SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0;
-                    let allowed = self.facts.role != AppRole::RemoteMonitor
-                        && self.settings.controllers
-                        && (focused || self.settings.background_controllers);
-                    if acted.is_none() && !allowed {
+                    let ControllerGate { stream, focused } = controller_gate(
+                        SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0,
+                        self.sends_controllers(),
+                        self.settings.background_controllers,
+                    );
+                    if acted.is_none() && !stream {
                         return;
                     }
                     if launch_curtain::pad_input(kind) && self.curtain_down() && !self.menu_visible
@@ -956,7 +1128,12 @@ impl Streaming {
         window: *mut SDL_Window,
         renderer: *mut SDL_Renderer,
     ) {
-        let sent @ (rx, ry, sw, sh) = self.pointer_map(window, renderer).reference(x, y);
+        self.send_absolute_position(self.pointer_map(window, renderer).reference(x, y));
+    }
+
+    fn send_absolute_position(&mut self, sent: (i16, i16, i16, i16)) {
+        self.note_filter_positions();
+        let (rx, ry, sw, sh) = sent;
         let queued = self
             .session
             .input(|q| q.send_mouse_position(rx, ry, sw, sh).is_ok());
@@ -1069,10 +1246,10 @@ impl Streaming {
                     let release = crate::shortcuts::chord_for(Scope::Stream, Action::Capture)
                         .map(crate::shortcuts::Chord::text);
                     self.show_toast(match (on, release) {
-                        (true, Some(keys)) => trf("Input captured. {} releases it.", &[&keys]),
-                        (true, None) => tr("Input captured.").to_owned(),
+                        (true, Some(keys)) => trf("Your mouse and keyboard control the PC. {} frees them.", &[&keys]),
+                        (true, None) => tr("Your mouse and keyboard control the PC.").to_owned(),
                         (false, _) => {
-                            tr("Input released. Click the stream to capture it.").to_owned()
+                            tr("Your mouse and keyboard are free. Click the stream to control the PC again.").to_owned()
                         }
                     });
                     return;

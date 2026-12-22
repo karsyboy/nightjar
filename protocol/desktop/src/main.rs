@@ -14,6 +14,7 @@ mod autostart;
 mod autostream;
 mod cli;
 mod conn_test;
+mod control_channel;
 #[cfg(windows)]
 mod crash_dump;
 #[cfg(feature = "demo-library")]
@@ -133,6 +134,9 @@ struct App {
     quitting_on_leave: Option<(u64, String)>,
     /// The message for a stream the PC failed, until the PC said why (`show_pending_end`).
     pending_end: Option<PendingEnd>,
+    /// A PC just added by its address, the page it was added on, and until when its first answer
+    /// starts the pairing (`pair_added_step`).
+    added: Option<(u64, Screen, Instant)>,
     identity: Option<Receiver<Result<ClientIdentity, String>>>,
     shortcut_file: Option<(bool, sdl::FileChoice)>,
     /// Where Export latency CSV saves the last stream's measurements, being chosen.
@@ -161,8 +165,12 @@ struct App {
     hdr_wait: Option<Instant>,
     /// The start a failed start's card offers to make again (`Command::RetryLaunch`).
     failed_launch: Option<(u64, i32, bool, LaunchKind)>,
+    /// What the player chose in the stream `failed_launch` goes back to.
+    kept: StreamKept,
     /// A pairing link from the system, until the launcher can ask about it.
     links: Arc<link_channel::Inbox>,
+    /// What `nightjar json` asks this window.
+    control: control_channel::Desk,
     #[cfg(feature = "demo-library")]
     demo: demo_driver::Driver,
     waker: hosts::Waker,
@@ -182,8 +190,9 @@ struct App {
     quit_requested: bool,
     /// Under gamescope, hidden while a controller is in use outside streams.
     pointer: handheld::Pointer,
-    /// The stream being started plays in SDR although HDR was asked for (gamescope without HDR): its start says so.
-    hdr_note: bool,
+    /// Why the stream being started plays in SDR although HDR was asked for (gamescope without HDR,
+    /// or HDR at Auto straight to the display): its start says so.
+    hdr_note: Option<String>,
     /// The launcher keeps the screen awake for a while after controller input or a stream.
     screen_awake: sdl::LauncherAwake,
     /// What the stream being started plays without, straight to the display without the GPU renderer
@@ -199,9 +208,8 @@ struct App {
     dock_vrr_checked: bool,
     /// SteamOS BenQ GR10 dock VRR preflight warning (permission or failure), shown non-blockingly.
     dock_vrr_note: Option<String>,
-    /// The PC (by id) refused full chroma after this start's launch: the start made again for it
-    /// runs without it (`full_chroma::decide`).
-    full_chroma_off: Option<u64>,
+    /// Why the pending launch is resuming without full chroma.
+    full_chroma_off: Option<app::ChromaRetry>,
     running: bool,
     autostream: Option<autostream::Autostream>,
     cli: Option<cli::CliLaunch>,
@@ -367,7 +375,7 @@ mod ios_main {
                 unsafe {
                     *appstate = Box::into_raw(state).cast();
                     #[cfg(target_os = "ios")]
-                    SDL_AddEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut());
+                    SDL_AddEventWatch(Some(ios_bridge::watch_events), std::ptr::null_mut());
                 }
                 SDL_APP_CONTINUE
             }
@@ -487,9 +495,7 @@ mod ios_main {
         }
         app.step();
         #[cfg(target_os = "ios")]
-        if ios_bridge::known_foldable() {
-            app.hold_full_rate();
-        }
+        app.pace_display();
         let keep_running = app.running;
         drop(app);
         // Drain any background suspend deferred while `app.step()` held the `RefCell` borrow,
@@ -521,7 +527,7 @@ mod ios_main {
             #[cfg(target_os = "ios")]
             // SAFETY: unregister the same callback and userdata installed by app_init.
             unsafe {
-                SDL_RemoveEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut())
+                SDL_RemoveEventWatch(Some(ios_bridge::watch_events), std::ptr::null_mut())
             };
             ios_bridge::hold_full_rate(false);
             eprintln!("nightjar: leaving");
@@ -534,6 +540,17 @@ mod ios_main {
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn main() {
     ios_main::enter();
+}
+
+/// `screenshots` beside the settings, or on iPhone and iPad, where nobody can open that folder,
+/// `Screenshots` in Nightjar's folder of the Files app.
+fn default_screenshot_dir(store: &Store) -> PathBuf {
+    config::downloads_dir()
+        .filter(|_| cfg!(target_os = "ios"))
+        .map_or_else(
+            || store.dir().join("screenshots"),
+            |folder| folder.join("Screenshots"),
+        )
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
@@ -549,16 +566,26 @@ fn main() {
     LAUNCH.get_or_init(std::time::Instant::now);
     // Every request to a host says which Nightjar asks: `User-Agent: Nightjar/<version>`.
     nightjar_core::http::set_app_version(VERSION);
-    // Package checks run without a window: `nightjar --check-pyrowave <report file>`.
+    // Checks of a package and of a device run without a window: `nightjar --check-pyrowave <report
+    // file>`, and on Linux `--check-decoders`.
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|flag| flag == "--check-pyrowave") {
+    let check: Option<fn(&std::path::Path) -> i32> =
+        match args.next().as_deref().and_then(|flag| flag.to_str()) {
+            Some("--check-pyrowave") => Some(stream::pyrowave_mode::package_check),
+            #[cfg(target_os = "linux")]
+            Some("--check-decoders") => Some(|report| {
+                // Before Mesa loads, as for a stream, whose decode times these are.
+                amd_decode::request();
+                stream::pipeline::check_decoders(report)
+            }),
+            _ => None,
+        };
+    if let Some(check) = check {
         let Some(report) = args.next() else {
-            eprintln!("nightjar: --check-pyrowave needs a report file");
+            eprintln!("nightjar: a check needs a report file");
             std::process::exit(64);
         };
-        std::process::exit(stream::pyrowave_mode::package_check(std::path::Path::new(
-            &report,
-        )));
+        std::process::exit(check(std::path::Path::new(&report)));
     }
     // Frontends start a stream directly (see `cli`); a release build has no console to print to.
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -601,6 +628,11 @@ fn main() {
                 }
             };
             std::process::exit(code);
+        }
+        // `json`: one object on stdout, then out, without a window or the log.
+        Ok(cli::Parsed::Json(request)) => {
+            cli::use_parent_console();
+            std::process::exit(cli::run_json(&request));
         }
         // `wake-relay`: status lines on stdout until stopped, without a window or the log.
         Ok(cli::Parsed::WakeRelay(relay)) => {
@@ -934,6 +966,15 @@ fn init_app_inner(
     {
         eprintln!("nightjar: pairing links do not come to this window: {e}");
     }
+    // Every window that can stream, a frontend's start too: Steam starts those.
+    let control = if cfg!(feature = "demo-library") || second_screen::this_process() {
+        control_channel::Desk::default()
+    } else {
+        control_channel::listen(waker.clone()).unwrap_or_else(|e| {
+            eprintln!("nightjar: `nightjar json` does not reach this window: {e}");
+            control_channel::Desk::default()
+        })
+    };
     #[cfg(not(feature = "demo-library"))]
     let records =
         host_store.load_records::<config::HostRecord, _>(config::keep_readable_settings_value);
@@ -1055,16 +1096,17 @@ fn init_app_inner(
     };
     let screenshot_dir = std::env::var_os("NIGHTJAR_SCREENSHOT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| store.dir().join("screenshots"));
+        .unwrap_or_else(|| default_screenshot_dir(&store));
     let mut pads = Gamepads::default();
     pads.mappings = mappings;
     pads.configure(&settings);
     pads.set_sc26_waker(Some(waker.clone()));
+    let shows_launcher = !cfg!(feature = "demo-library")
+        && cli.is_none()
+        && std::env::var_os("NIGHTJAR_AUTOSTREAM").is_none();
     let updates = update_check::Updates::start(
-        settings.check_updates
-            && !cfg!(feature = "demo-library")
-            && cli.is_none()
-            && std::env::var_os("NIGHTJAR_AUTOSTREAM").is_none(),
+        settings.check_updates && shows_launcher,
+        shows_launcher,
         waker.clone(),
         store.dir().join("update-skipped.txt"),
     );
@@ -1160,6 +1202,7 @@ fn init_app_inner(
         pending_replace: None,
         quitting_on_leave: None,
         pending_end: None,
+        added: None,
         identity: None,
         shortcut_file: None,
         latency_csv_file: None,
@@ -1173,7 +1216,9 @@ fn init_app_inner(
         network_launch: None,
         hdr_wait: None,
         failed_launch: None,
+        kept: Default::default(),
         links,
+        control,
         #[cfg(feature = "demo-library")]
         demo: demo_driver::start(waker.clone()),
         waker: waker.clone(),
@@ -1188,7 +1233,7 @@ fn init_app_inner(
         ui_feedback: ui_feedback::UiFeedbackPlayer::new(),
         quit_requested: false,
         pointer: handheld::Pointer::new(handheld::gamescope()),
-        hdr_note: false,
+        hdr_note: None,
         screen_awake: sdl::LauncherAwake::default(),
         kms_notes: Vec::new(),
         packed_note: None,
@@ -1278,6 +1323,7 @@ impl App {
         self.sync_tray();
         self.sync_mcp_bridge();
         self.handle_tray_events();
+        self.answer_control();
         if !self.running {
             return;
         }

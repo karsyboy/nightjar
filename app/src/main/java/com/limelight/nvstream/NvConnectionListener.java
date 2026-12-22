@@ -18,11 +18,17 @@ public interface NvConnectionListener {
     void displayMessage(String message);
     void displayTransientMessage(String message);
 
+    /** The player requested a specific Dolby format and the connected stream is using Opus. */
+    default void audioPassthroughFallback(String message) { displayTransientMessage(message); }
+
     /**
      * A resume found that the stream moved to {@code device}; empty when this device may not know its name. Comes
      * before the failed stage, on the connection's thread.
      */
     default void streamMoved(String device) {}
+
+    /** The PC waits for the person playing to let this device in. On a thread of its own, before the next stage. */
+    default void joinWaiting() {}
 
     /** The stream's network went away. On ConnectivityManager's thread. */
     default void streamNetworkLost() {}

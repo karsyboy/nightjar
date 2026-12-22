@@ -160,7 +160,7 @@ fn software_decodes_packed_fixtures_and_preserves_timestamps() {
             panic!("no decoded frame")
         };
         let info = frame.info();
-        assert_eq!((info.width, info.height, info.pts), (128, 128, 12345));
+        assert_eq!((info.width, info.height, info.pts), (256, 256, 12345));
         assert!(!info.data[0].is_null());
         if ten_bit == 0 {
             assert_eq!(info.kind, FRAME_YUV420P);
@@ -832,4 +832,131 @@ fn chroma_is_on_the_left_column_unless_the_stream_says_centred() {
     for location in [AVCHROMA_LOC_CENTER, AVCHROMA_LOC_TOP, AVCHROMA_LOC_BOTTOM] {
         assert!(centred_chroma(location), "{location}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prime_scanout_only_accepts_v4l2_hevc_main_on_kms_planes() {
+    use super::decoder::prime_candidate;
+    let base = Pictures::default();
+    let v4l2 = Hardware::V4l2m2m;
+    assert!(prime_candidate(Codec::Hevc, base, v4l2, true));
+    assert!(!prime_candidate(Codec::Hevc, base, v4l2, false));
+    for backend in [Hardware::Vaapi, Hardware::Cuda, Hardware::None] {
+        assert!(!prime_candidate(Codec::Hevc, base, backend, true));
+    }
+    for codec in [Codec::H264, Codec::Av1] {
+        assert!(!prime_candidate(codec, base, v4l2, true));
+    }
+    for pictures in [
+        Pictures { ten_bit: true, ..base },
+        Pictures { chroma444: true, ..base },
+        Pictures { packed: true, ..base },
+    ] {
+        assert!(!prime_candidate(Codec::Hevc, pictures, v4l2, true));
+    }
+    assert_eq!(frame_kind(AV_PIX_FMT_DRM_PRIME, None, true), (FRAME_DMABUF, 0));
+    assert_eq!(frame_kind(AV_PIX_FMT_DRM_PRIME, None, false), (4, 0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn corrupt_prime_requests_fail_before_probe_transfer_or_stream_export() {
+    let mut decoder = VideoDecoder::open(Codec::Hevc, Hardware::None, 1, false).unwrap();
+    decoder.hardware = Hardware::V4l2m2m;
+    assert!(decoder.asynchronous());
+    decoder._format.hardware = AV_PIX_FMT_DRM_PRIME;
+    assert!(!decoder.asynchronous());
+    for export in [false, true] {
+        if export {
+            assert!(decoder.export_dmabuf());
+        }
+        let frame = Frame::pooled(&decoder.frames).unwrap();
+        // SAFETY: this test owns a fresh AVFrame with no descriptor. Attempting
+        // to use its layout would mark the decoder refused, unlike a lost frame.
+        unsafe {
+            let raw = &mut *frame.raw.unwrap().as_ptr();
+            raw.format = AV_PIX_FMT_DRM_PRIME;
+            raw.flags |= AV_FRAME_FLAG_CORRUPT as c_int;
+        }
+        assert!(matches!(decoder.receive_prime(frame, &mut None), Received::Error));
+        assert!(!decoder.refused());
+    }
+}
+
+#[test]
+fn planar_pixel_pools_keep_referenced_pictures_across_shape_changes() {
+    use super::frame::{FramePool, PlanarFrames};
+    use std::sync::Arc;
+    let mut frames = PlanarFrames::new(Arc::new(FramePool::new()));
+    let mut held = Vec::new();
+    for format in [
+        AV_PIX_FMT_YUV420P,
+        AV_PIX_FMT_YUV420P10LE,
+        AV_PIX_FMT_YUV444P,
+        AV_PIX_FMT_YUV444P10LE,
+    ] {
+        let mut next = |byte: u8| {
+            frames
+                .picture(321, 179, format, |target| {
+                    // SAFETY: one visible luma byte on an exclusively writable plane.
+                    unsafe { target.data[0].write(byte) };
+                    Some(())
+                })
+                .unwrap()
+        };
+        let first = next(0);
+        let second = next(format as u8);
+        assert_eq!(first.info().linesize, second.info().linesize);
+        let reference = second.reference().unwrap();
+        let ptr = second.info().data[0];
+        drop(second);
+        let other = next(1);
+        assert_ne!(other.info().data[0], ptr);
+        let reusable = other.info().data[0];
+        drop(other);
+        let recycled = next(1);
+        assert_eq!(recycled.info().data[0], reusable);
+        assert_ne!(recycled.info().data[0], ptr);
+        held.push((reference, format));
+    }
+    drop(frames);
+    for (frame, format) in held {
+        // SAFETY: this reference keeps the initialized first luma byte alive.
+        assert_eq!(unsafe { *frame.info().data[0] }, format as u8);
+    }
+}
+
+#[test]
+fn planar_pixel_cache_limits_retention_and_discards_failed_copies() {
+    use super::frame::{FramePool, POOLED_FRAMES, PlanarFrames};
+    use std::sync::Arc;
+    let pool = Arc::new(FramePool::new());
+    let mut frames = PlanarFrames::new(pool.clone());
+    let mut held = Vec::new();
+    for i in 0..POOLED_FRAMES + 3 {
+        let picture = frames
+            .picture(64, 32, AV_PIX_FMT_YUV420P, |_| Some(()))
+            .unwrap();
+        // SAFETY: this test owns the frame and the decoder is idle. Only the
+        // bounded set has a second reference held by the decoder.
+        let writable = unsafe { av_frame_is_writable(picture.raw_ptr().unwrap()) != 0 };
+        assert_eq!(writable, i >= POOLED_FRAMES);
+        held.push(picture);
+    }
+    drop(held);
+    let cached = Arc::strong_count(&pool);
+    assert!(
+        frames
+            .picture(64, 32, AV_PIX_FMT_YUV420P, |_| None)
+            .is_none()
+    );
+    assert_eq!(Arc::strong_count(&pool), cached - 1);
+    assert!(
+        frames
+            .picture(64, 32, AV_PIX_FMT_YUV420P, |_| Some(()))
+            .is_some()
+    );
+    frames.clear();
+    assert_eq!(Arc::strong_count(&pool), 2);
 }

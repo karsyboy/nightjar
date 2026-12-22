@@ -6,13 +6,12 @@ use super::*;
 use nightjar_core::connect::{
     launch as core_launch, lifecycle as core_lifecycle, preflight as core_preflight,
 };
-use nightjar_policy::connect_text::{
-    self, HttpCauseKey, StageKey, StartCauseKey, TerminationTextKey,
-};
+use nightjar_policy::connect_text::{HttpCauseKey, StageKey, StartCauseKey};
 
 mod attempts;
 pub use attempts::Attempts;
 mod early;
+mod failure_text;
 mod run;
 pub use early::env_flag;
 pub(super) use early::{
@@ -66,6 +65,17 @@ fn reconnecting_stage_text(attempt: usize) -> String {
     )
 }
 
+/// Android's `party_audio_waiting` and `open_play_waiting_network`.
+fn waiting_text(what: recovery::WaitingFor) -> &'static str {
+    match what {
+        recovery::WaitingFor::Pc => en("Waiting for the PC…"),
+        recovery::WaitingFor::Network => en("Waiting for the network…"),
+    }
+}
+
+/// Android's `guest_waiting`.
+const JOIN_WAITS: &str = en("Waiting for the person playing to let you in…");
+
 fn stage_text(stage: Stage) -> &'static str {
     match nightjar_core::connect::stage_key(stage) {
         StageKey::FindingPc => en("Finding the PC"),
@@ -78,62 +88,8 @@ fn stage_text(stage: Stage) -> &'static str {
     }
 }
 
-pub fn termination_text(code: i32) -> Option<String> {
-    // nightjar-core reports a lost connection with DISCONNECTED (-1, also passed as FAILED),
-    // while the shared classifier's Disconnected case is -105: read the core code here, or a
-    // real disconnect falls through to the generic "(error -1)" text.
-    if code == nightjar_core::session::error::DISCONNECTED {
-        return Some(en("The connection to the PC was lost.").into());
-    }
-    Some(match connect_text::classify_termination(code) {
-        TerminationTextKey::Graceful => return None,
-        TerminationTextKey::NoVideoTraffic => {
-            en("No video arrived from the PC. A firewall may be blocking UDP ports 47998-48000.").into()
-        }
-        TerminationTextKey::NoVideoFrame => {
-            en("Video arrived but no complete picture could be assembled.").into()
-        }
-        TerminationTextKey::UnexpectedEarly => {
-            en("The PC ended the stream before the first picture. The game may have closed; start it again.").into()
-        }
-        TerminationTextKey::ProtectedContent => en("The PC stopped streaming protected content.").into(),
-        TerminationTextKey::FrameConversion => en("The PC could not convert the picture for streaming.").into(),
-        TerminationTextKey::HostGone | TerminationTextKey::Disconnected => {
-            // Android has no disconnected case and falls back to its generic text with the
-            // code; desktop keeps the explicit words (the follow-up is Android's case).
-            en("The connection to the PC was lost.").into()
-        }
-        TerminationTextKey::VulkanRenderer => {
-            // The renderer's own failure reason is not in this code-only text's reach on
-            // desktop (Android reads it from its renderer); the code itself is.
-            let other = connect_text::format_error_code(code);
-            trf("The video renderer failed on this device (error {}).", &[&other])
-        }
-        TerminationTextKey::Decoder => {
-            let other = connect_text::format_error_code(code);
-            trf("The video decoder failed on this device (error {}).", &[&other])
-        }
-        TerminationTextKey::Unexpected(_) => {
-            let other = connect_text::format_error_code(code);
-            trf("The stream ended unexpectedly (error {}).", &[&other])
-        }
-    })
-}
-
+pub use nightjar_desktop_config::failure_text::termination_text;
 pub use nightjar_policy::launch::host_ended_stream;
-
-pub(super) fn start_failure_text(
-    error: String,
-    stage: Stage,
-    reason: impl FnOnce() -> Option<String>,
-) -> String {
-    let reason = if nightjar_policy::launch::refused_in_handshake(Some(stage.name())) {
-        reason().filter(|r| !r.trim().is_empty())
-    } else {
-        None
-    };
-    doctor::with_host_reason(error, reason.as_deref())
-}
 
 pub fn connect_timeout_text() -> String {
     tr("The graphics driver or a video decoder stopped answering while Nightjar started the stream, so Nightjar stopped waiting. Connect again; if it keeps happening, update or reinstall the graphics driver.").to_owned()
@@ -150,6 +106,29 @@ fn http_cause(error: &nightjar_core::http::Error) -> Option<&'static str> {
 fn start_cause(stage: Stage) -> Option<&'static str> {
     match nightjar_core::connect::start_cause_key(stage)? {
         StartCauseKey::DidNotFinish => Some(en("The PC did not finish starting the stream.")),
+    }
+}
+
+/// `nightjar_policy::recovery::HOST_STILL_CLOSING`, which stays English to compare with the PC's words.
+const STILL_CLOSING: &str = en("The previous stream is still closing. Try again in a few seconds.");
+const STREAM_LIMIT: &str =
+    en("The PC allows no further stream right now. It may still count the one that dropped.");
+
+/// The `refusal` of a start the PC answered with `code` and `message`: one that `open_stream_refusal`
+/// knows is tried again by a recovery, which names it if it gives up. A start without a recovery
+/// shows the refusal.
+fn retried_refusal(refusal: ConnectError, code: i32, message: &str) -> ConnectError {
+    use nightjar_policy::recovery::{OpenStreamRefusal, open_stream_refusal};
+    let Some(why) = open_stream_refusal(code, message) else {
+        return refusal;
+    };
+    ConnectError {
+        retryable: true,
+        cause: Some(match why {
+            OpenStreamRefusal::StillClosing => STILL_CLOSING,
+            OpenStreamRefusal::StreamLimit => STREAM_LIMIT,
+        }),
+        ..refusal
     }
 }
 
@@ -225,6 +204,11 @@ fn connect_with_recovery(
     shared: Arc<Shared>,
     interrupt: &Interrupt,
 ) -> Result<(Session, Facts), ConnectError> {
+    let port = if plan.record.http_port == 0 {
+        nightjar_core::http::DEFAULT_HTTP_PORT
+    } else {
+        plan.record.http_port
+    };
     loop {
         if let Some(recovery) = &mut plan.recovery {
             let delay = recovery.next_delay(recovery::now_ms()).ok_or_else(|| {
@@ -240,15 +224,12 @@ fn connect_with_recovery(
                     Duration::from_millis(20).min(until.saturating_duration_since(Instant::now())),
                 );
             }
-            let port = if plan.record.http_port == 0 {
-                nightjar_core::http::DEFAULT_HTTP_PORT
-            } else {
-                plan.record.http_port
-            };
             wait_for_route(
                 &plan.record.address,
                 port,
                 recovery.remaining(recovery::now_ms()),
+                recovery.attempts() as usize,
+                &shared,
                 interrupt,
             )?;
         }
@@ -261,7 +242,17 @@ fn connect_with_recovery(
                 lock(&shared.frames).clear();
                 shared.next_attempt();
             }
-            result => return result,
+            result => {
+                if result.is_ok() {
+                    recovery::stream_started(
+                        &plan.record.address,
+                        port,
+                        plan.info.https_port,
+                        plan.recovery.is_none(),
+                    );
+                }
+                return result;
+            }
         }
     }
 }
@@ -270,12 +261,22 @@ fn wait_for_route(
     address: &str,
     port: u16,
     remaining_ms: u64,
+    attempt: usize,
+    shared: &Shared,
     interrupt: &Interrupt,
 ) -> Result<(), ConnectError> {
+    let checks = recovery::RouteChecks::new(address, port);
+    let words = recovery::WaitWords::default();
     let outcome = recovery::wait_for_route(
         recovery::now_ms() + remaining_ms,
         &recovery::now_ms,
-        &|| recovery::route_problem(address, port),
+        &|| {
+            let problem = checks.problem();
+            if let Some(what) = words.after(problem.as_deref()) {
+                shared.notify(Notice::WaitingFor(what));
+            }
+            problem
+        },
         &|| interrupt.is_interrupted(),
         &|ms| {
             let until = Instant::now() + Duration::from_millis(ms);
@@ -292,6 +293,9 @@ fn wait_for_route(
         &|msg| eprintln!("nightjar: {msg}"),
         &|msg| eprintln!("nightjar: {msg}"),
     );
+    if words.shown() {
+        shared.notify(Notice::Reconnecting(attempt));
+    }
     match outcome {
         recovery::RouteWaitOutcome::Cancelled => Err("Cancelled.".into()),
         recovery::RouteWaitOutcome::Reachable | recovery::RouteWaitOutcome::Exhausted => Ok(()),
@@ -417,13 +421,24 @@ pub(super) fn session_config(
     }
 }
 
+/// The shift for the stream's presents: Frame Warp, motion cover or both, as far as the settings ask
+/// and the PC offers.
 pub(super) fn frame_warp_for(
     settings: &Settings,
     role: AppRole,
     capabilities: &nightjar_core::http::HostCapabilities,
 ) -> Option<Arc<nightjar_core::frame_warp::FrameWarp>> {
-    (settings.frame_warp && role == AppRole::Stream && capabilities.has(Feature::FrameWarp))
-        .then(|| nightjar_core::frame_warp::FrameWarp::new(Some(0), super::frame_warp::MASK_EDGE))
+    let asks = |on: bool, feature| on && role == AppRole::Stream && capabilities.has(feature);
+    let warps = asks(settings.frame_warp, Feature::FrameWarp);
+    let covers = asks(settings.motion_cover, Feature::MotionCover);
+    (warps || covers).then(|| {
+        nightjar_core::frame_warp::FrameWarp::asking(
+            warps.then_some(0),
+            super::frame_warp::MASK_EDGE,
+            warps,
+            covers,
+        )
+    })
 }
 
 pub(super) fn roaming_config(settings: &Settings, watching: bool) -> RoamingConfig {
@@ -481,6 +496,7 @@ pub(super) fn keep_roam_watch(shared: &Shared, watch: Option<crate::network::Roa
 pub(super) fn rejoin(mut plan: LaunchPlan, role: AppRole) -> Option<LaunchPlan> {
     plan.confirm_replace = false;
     plan.join = false;
+    plan.reconnecting = true;
     plan.resume = role == AppRole::Stream;
     if plan.resume && plan.app.control != nightjar_core::http::AppControl::None {
         if plan.info.current_game == 0 {

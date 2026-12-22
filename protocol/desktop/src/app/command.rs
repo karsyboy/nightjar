@@ -30,11 +30,7 @@ pub(super) fn refresh_pc(hosts: &mut Hosts, launcher: &mut Launcher, id: u64) ->
 }
 
 pub(super) fn library_running_for_quit(pc: Option<&hosts::Host>) -> bool {
-    // Another device's game is in the library alone: serverinfo names it to its owner.
-    // Only trust the live library with no native error (matching `hero_stage`).
-    pc.filter(|h| h.native.library_live && h.native.error.is_none())
-        .and_then(hosts::Host::library)
-        .is_some_and(|library| library.games.iter().any(|g| g.running))
+    pc.is_some_and(|pc| pc.native.library_running())
 }
 
 impl App {
@@ -217,9 +213,16 @@ impl App {
                 }
             }
             Command::Pair(host) => {
-                let Some(pc) = self.hosts.get(host).filter(|pc| !pc.paired()) else {
+                let Some(pc) = self.hosts.get(host) else {
                     return;
                 };
+                if pc.paired() {
+                    // A start was refused as not paired before the next poll could notice: the PC is
+                    // asked again, and its answer opens the pairing (`pair_added_step`).
+                    self.pair_when_answered(host);
+                    self.hosts.poll_one(host);
+                    return;
+                }
                 if let Some(why) = pc.pairing_blocked() {
                     self.launcher.pair_failed(host, why, false);
                     return;
@@ -289,6 +292,15 @@ impl App {
                                 hosts::wake_relay::no_relay_message(&name),
                             );
                         }
+                        hosts::WakeStart::Away { body } => {
+                            self.waking.end();
+                            self.away_wake.clear();
+                            self.launcher.ask(Dialog::WakeFailed {
+                                host,
+                                title: tr("Could not wake the PC").to_owned(),
+                                body,
+                            });
+                        }
                         hosts::WakeStart::Disabled => {
                             self.waking.end();
                             self.away_wake.clear();
@@ -308,6 +320,10 @@ impl App {
                 self.hosts.cancel_wake();
                 self.waking.end();
                 self.away_wake.clear();
+                // A start from the command line waits for this wake, and ends with it.
+                if let Some(cli) = self.cli.as_mut() {
+                    cli.cancel();
+                }
             }
             Command::SleepOffer { host, ask } => self.hosts.sleep_offer(host, ask),
             Command::Sleep {
@@ -549,6 +565,15 @@ impl App {
                     self.shortcut_file = Some((export, sdl::choose_json_file(self.window, export)));
                 }
             }
+            Command::ShowFolder(dir) => {
+                #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+                if let Err(e) = logfile::show_folder(&dir) {
+                    self.launcher.message(tr("Could not open the folder"), e);
+                }
+                // An iPhone or Apple TV has no file manager to open one in; the button is not there.
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                drop(dir);
+            }
             Command::OpenLogs => {
                 if let Err(e) = logfile::open_folder() {
                     self.launcher
@@ -647,7 +672,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 display_name,
                 kind,
             } => {
-                if !cfg!(any(target_os = "ios", target_os = "tvos"))
+                if !cfg!(target_os = "tvos")
                     && self.color_lut_file.is_none()
                     && !display_id.trim().is_empty()
                 {
@@ -837,9 +862,22 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     .files
                     .choose(|done| sdl::choose_files(window, done));
             }
+            Command::ShareFile(path) => {
+                let window = crate::ios_bridge::uikit_window(self.window);
+                if !crate::ios_bridge::share_file(window, &path) {
+                    eprintln!("nightjar: no share sheet for {}", path.display());
+                }
+            }
             Command::OpenWebUi(url) => {
                 if let Some((title, body)) = host_page::open_web_ui(&url, sdl::open_url) {
                     self.launcher.message(title, body);
+                }
+            }
+            // The value of `UIApplicationOpenSettingsURLString`: Nightjar's own page in Settings.
+            Command::OpenAppSettings => {
+                if let Err(e) = sdl::open_url("app-settings:") {
+                    eprintln!("nightjar: could not open the system's settings: {e}");
+                    self.launcher.toast(e);
                 }
             }
             // No browser to open a guide in (an Apple TV): Nightjar's own Help says the same.
@@ -868,8 +906,13 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 }
                 _ => self
                     .launcher
-                    .message(tr("No pairing link to paste"), tr(hosts::CLIPBOARD_NO_LINK)),
+                    .no_link_pasted(tr("No pairing link to paste"), tr(hosts::CLIPBOARD_NO_LINK)),
             },
+            Command::ScanQr => {
+                if !crate::ios_bridge::start_qr_scanner(tr("Cancel")) {
+                    self.launcher.no_code_scanned(tr(hosts::NO_CAMERA));
+                }
+            }
             Command::Unpair(host) => {
                 // The library and the certificate go when the PC has answered (see the event).
                 if let Err(e) = self.hosts.unpair(host) {
@@ -970,6 +1013,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
             }
             Command::RetryLaunch => {
                 if let Some((host, app, resume, kind)) = self.failed_launch.take() {
+                    let host = self.hosts.canonical_id(host);
                     self.launch(host, app, resume, kind, LaunchFrom::Retry);
                 }
             }

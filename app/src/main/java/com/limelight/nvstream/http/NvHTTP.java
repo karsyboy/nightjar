@@ -65,6 +65,8 @@ public class NvHTTP implements AutoCloseable {
     private final int httpPort;
     private X509Certificate serverCert;
     private volatile boolean serverInfoFromAnotherCertificate;
+    private String hostKey;
+    private String expectedServerId;
     private HostCapabilities hostCaps = HostCapabilities.UNKNOWN;
     private final SnapshotParser snapshotParser;
     private volatile ParsedSnapshotCache parsedSnapshotCache;
@@ -75,6 +77,20 @@ public class NvHTTP implements AutoCloseable {
         public LaunchTimeoutException(int seconds) {
             super("The host did not answer the launch within " + seconds + " seconds");
             this.seconds = seconds;
+        }
+    }
+
+    /** The PC with the pinned certificate refused this device: it answered, and only pairing again helps. */
+    public static final class NotPairedException extends IOException {
+        NotPairedException() {
+            super("The PC no longer knows this device");
+        }
+    }
+
+    /** Something with another certificate answered at the PC's address: the PC set up again, or another machine. */
+    public static final class AnotherPcException extends IOException {
+        AnotherPcException() {
+            super("Another certificate answered at the PC's address");
         }
     }
 
@@ -150,26 +166,48 @@ public class NvHTTP implements AutoCloseable {
         reaper.close();
     }
 
-    public String getServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
+    /** Bind the stream client before its first request, including later launch and session refreshes. */
+    public void expectPairedHost(String key, String serverId) {
+        hostKey = key;
+        expectedServerId = serverId != null ? serverId : key;
+    }
+
+    private void verifyServerId(String id) throws IOException {
+        if (hostKey != null && (expectedServerId.isEmpty() || !expectedServerId.equals(id))) {
+            throw new IOException("Host identity changed");
+        }
+    }
+
+    private Json.Obj fetchServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
         serverInfoFromAnotherCertificate = false;
         Json.Obj ok = unwrapOkObj(NightjarHttpJni.getServerInfo(handle, likelyOnline), true);
-        serverInfoFromAnotherCertificate = "cert_mismatch".equals(ok.optString("path"));
+        String path = ok.optString("path");
+        serverInfoFromAnotherCertificate = "cert_mismatch".equals(path);
+        // Discovery may fall back to HTTP. A stream must use the selected PC's pinned certificate.
+        if (hostKey != null && "refused".equals(path)) throw new NotPairedException();
+        if (hostKey != null && serverInfoFromAnotherCertificate) throw new AnotherPcException();
+        if (hostKey != null && !"pinned".equals(path)) {
+            throw new IOException("Host certificate could not be verified");
+        }
         try {
-            return ok.getObject("info").getString("raw");
+            return ok.getObject("info");
+        } catch (Json.SyntaxException e) {
+            throw new XmlPullParserException(e.getMessage());
+        }
+    }
+
+    public String getServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
+        try {
+            Json.Obj info = fetchServerInfo(likelyOnline);
+            verifyServerId(info.optString("unique_id"));
+            return info.getString("raw");
         } catch (Json.SyntaxException e) {
             throw new XmlPullParserException(e.getMessage());
         }
     }
 
     public ComputerDetails getComputerDetails(boolean likelyOnline) throws IOException, XmlPullParserException {
-        serverInfoFromAnotherCertificate = false;
-        Json.Obj ok = unwrapOkObj(NightjarHttpJni.getServerInfo(handle, likelyOnline), true);
-        serverInfoFromAnotherCertificate = "cert_mismatch".equals(ok.optString("path"));
-        try {
-            return detailsFromSnapshot(ok.getObject("info"));
-        } catch (Json.SyntaxException e) {
-            throw new XmlPullParserException(e.getMessage());
-        }
+        return detailsFromSnapshot(fetchServerInfo(likelyOnline));
     }
 
     public ComputerDetails getComputerDetails(String serverInfo) throws IOException, XmlPullParserException {
@@ -193,8 +231,13 @@ public class NvHTTP implements AutoCloseable {
         }
     }
 
-    private ComputerDetails detailsFromSnapshot(Json.Obj snap) throws XmlPullParserException {
+    private ComputerDetails detailsFromSnapshot(Json.Obj snap) throws IOException, XmlPullParserException {
         ComputerDetails details = NvHttpJson.detailsFromSnapshot(snap, httpPort);
+        if (hostKey != null) {
+            verifyServerId(details.uuid);
+            details.serverId = details.uuid;
+            details.uuid = hostKey;
+        }
         hostCaps = details.caps;
         return details;
     }

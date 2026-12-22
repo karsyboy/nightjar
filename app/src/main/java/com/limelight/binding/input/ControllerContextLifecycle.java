@@ -120,6 +120,7 @@ final class ControllerContextLifecycle {
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice dev = InputDevice.getDevice(id);
             if (dev == null) continue;
+            handler.classifier.logControllerCandidate(dev);
             if ((dev.getSources() & InputDevice.SOURCE_JOYSTICK) != 0 ||
                     (dev.getSources() & InputDevice.SOURCE_GAMEPAD) != 0) {
                 if (ControllerDeviceClassifier.getMotionRangeForJoystickAxis(dev, MotionEvent.AXIS_X) != null &&
@@ -153,6 +154,10 @@ final class ControllerContextLifecycle {
     void stopHandler() {
         if (handler.stopped) return;
         handler.stopped = true;
+        handler.heldRemoteKeys.clear();
+        TouchGyroSensor aim = handler.motion.localAim;
+        if (aim != null) handler.activityContext.runOnUiThread(aim::close);
+        handler.motion.retireOnscreenMotion();
         handler.presenceListener = null;
         handler.inputManager.unregisterInputDeviceListener(handler);
         for (ControllerHandler.InputDeviceContext deviceContext : handler.inputDeviceContexts.values()) {
@@ -198,6 +203,7 @@ final class ControllerContextLifecycle {
         handler.backgroundThreadHandler.removeCallbacksAndMessages(null);
         handler.sceManager.stop();
         handler.quitBackgroundThread();
+        handler.hostOutputs.quit();
         handler.motionSensorThread.quit();
         if (handler.slotStateHandle != 0L) {
             NightjarInputJni.slotStateDestroy(handler.slotStateHandle);

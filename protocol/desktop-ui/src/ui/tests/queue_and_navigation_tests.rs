@@ -75,6 +75,7 @@ fn a_worker_s_message_waits_for_the_pin_and_the_replace_prompt_but_not_for_a_run
     l.ask(Dialog::ConfirmReplace {
         app: "Hades".into(),
         running: "Celeste".into(),
+        played_on: None,
     });
     l.notify(tr("Could not quit the game"), "busy");
     assert!(
@@ -104,6 +105,42 @@ fn a_worker_s_message_waits_for_the_pin_and_the_replace_prompt_but_not_for_a_run
     });
     l.message(tr("Could not unpair"), "now");
     assert!(matches!(&l.dialog, Dialog::Message { body, .. } if body == "now"));
+}
+
+#[test]
+fn a_refused_approval_waits_for_the_dialog_the_player_went_on_to() {
+    let mut l = launcher(true, true);
+    l.ask(Dialog::AddHost {
+        text: "192.0.2.".into(),
+        error: None,
+    });
+    l.pairing_answered(1, "gone", "Tablet", false, Err("Wrong PIN".into()));
+    assert!(
+        matches!(&l.dialog, Dialog::AddHost { text, .. } if text == "192.0.2."),
+        "a typed address is not thrown away"
+    );
+    l.dialog = Dialog::None;
+    assert!(l.next_queued());
+    assert!(matches!(&l.dialog, Dialog::Message { body, .. } if body == "Wrong PIN"));
+}
+
+#[test]
+fn a_finished_pairing_leaves_the_focus_on_its_pc() {
+    let mut f = Frames::new(record("Studio", false, false), Reach::Online);
+    let id = f.hosts.list[0].id;
+    f.settle();
+    let key = f.l.focused_key.clone();
+    let focus = f.ctx.memory(|m| m.focused());
+    assert!(key.is_some() && focus.is_some());
+    f.l.ask(Dialog::Pairing {
+        host: id,
+        pin: "1234".into(),
+    });
+    f.settle();
+    assert!(f.l.pairing_finished(id, Ok(())));
+    f.settle();
+    assert!(f.no_dialog());
+    assert_eq!(f.ctx.memory(|m| m.focused()), focus, "{key:?}");
 }
 
 #[test]
@@ -1210,6 +1247,123 @@ fn the_usbipd_notice_gives_devices_back_only_when_asked() {
     );
 }
 
+/// A Home whose saved Lowest latency may only be the old default, with the question open.
+fn asked_about_balanced() -> Frames {
+    let mut f = Frames::new(record("Desk", true, false), Reach::Online);
+    f.l.go(Screen::Home);
+    f.settle();
+    assert!(!f.l.ask_balanced_pacing(), "a new install is never asked");
+    f.l.settings.frame_pacing = crate::config::FramePacing::Latency;
+    assert!(!f.l.ask_balanced_pacing(), "nor is a kept choice");
+    f.l.settings.balanced_pacing_notice = true;
+    assert!(f.l.ask_balanced_pacing());
+    f.settle();
+    f
+}
+
+#[test]
+fn the_question_about_balanced_has_two_answers_and_never_returns() {
+    use crate::config::FramePacing;
+    for (button, pacing) in [
+        ("Use Balanced", FramePacing::Balanced),
+        ("Keep Lowest latency", FramePacing::Latency),
+    ] {
+        let mut f = asked_about_balanced();
+        let place = f
+            .placed
+            .iter()
+            .find(|(t, ..)| t == button)
+            .map(|p| p.1)
+            .expect(button);
+        let commands = f.click_at(place.center(), egui::PointerButton::Primary);
+        assert!(
+            commands.iter().any(|c| matches!(c, Command::SaveSettings)),
+            "{button} is saved"
+        );
+        assert_eq!(f.l.settings.frame_pacing, pacing, "{button}");
+        assert!(f.no_dialog() && !f.l.settings.balanced_pacing_notice);
+        assert!(!f.l.ask_balanced_pacing(), "{button}: never again");
+    }
+}
+
+/// VRR and V-Sync off win over the pacing, so nobody is asked while one of them decides; a stream
+/// that Lowest latency paced shows that VRR does not.
+#[test]
+fn the_question_about_balanced_waits_until_the_answer_changes_something() {
+    let mut f = asked_about_balanced();
+    f.l.ask(Dialog::PairingHelp);
+    let _ = f.press(Key::Escape);
+    f.settle();
+    f.l.tearing_supported = true;
+    for (vrr, vsync, paced, asks) in [
+        (true, true, false, false),
+        (true, false, true, false),
+        (false, false, false, false),
+        (false, true, false, true),
+        (true, true, true, true),
+    ] {
+        (f.l.settings.vrr, f.l.settings.vsync) = (vrr, vsync);
+        f.l.lowest_latency_paced = paced;
+        assert_eq!(
+            f.l.ask_balanced_pacing(),
+            asks,
+            "VRR {vrr}, V-Sync {vsync}, paced {paced}"
+        );
+        if asks {
+            f.l.ask(Dialog::PairingHelp);
+            let _ = f.press(Key::Escape);
+            f.settle();
+        }
+        assert!(f.l.settings.balanced_pacing_notice, "unanswered");
+    }
+}
+
+/// Enter (a controller's A) takes the focused Keep, as Escape (B) does; Use Balanced is a step away.
+#[test]
+fn the_question_about_balanced_is_answered_without_a_pointer() {
+    use crate::config::FramePacing;
+    for (keys, pacing) in [
+        (&[Key::Enter][..], FramePacing::Latency),
+        (&[Key::Escape], FramePacing::Latency),
+        (&[Key::ArrowRight, Key::Enter], FramePacing::Balanced),
+    ] {
+        let mut f = asked_about_balanced();
+        let (key, steps) = keys.split_last().expect("a key");
+        for step in steps {
+            let _ = f.press(*step);
+            f.settle();
+        }
+        let commands = f.press(*key);
+        f.settle();
+        assert!(
+            commands.iter().any(|c| matches!(c, Command::SaveSettings)),
+            "{keys:?} is saved"
+        );
+        assert_eq!(f.l.settings.frame_pacing, pacing, "{keys:?}");
+        assert!(!f.l.settings.balanced_pacing_notice && !f.l.ask_balanced_pacing());
+    }
+}
+
+/// It waits for the launcher's own pages and for other dialogs, and a dialog that replaced it
+/// unanswered does not count as an answer.
+#[test]
+fn the_question_about_balanced_never_covers_another_and_comes_back_unanswered() {
+    let mut f = asked_about_balanced();
+    f.l.ask(Dialog::PairingHelp);
+    assert!(!f.l.ask_balanced_pacing(), "another dialog is open");
+    let _ = f.press(Key::Escape);
+    f.settle();
+    f.l.go(Screen::Settings);
+    f.settle();
+    assert!(!f.l.ask_balanced_pacing(), "not over the settings");
+    f.l.go(Screen::Home);
+    f.settle();
+    f.l.tv = true;
+    assert!(!f.l.ask_balanced_pacing(), "a TV has no such setting");
+    f.l.tv = false;
+    assert!(f.l.ask_balanced_pacing(), "still unanswered");
+}
+
 #[test]
 fn triggers_do_not_switch_main_menu_tabs_while_shoulders_do() {
     use crate::ui::numpad::{KEY_TRIGGER_LEFT, KEY_TRIGGER_RIGHT};
@@ -1254,4 +1408,48 @@ fn triggers_do_not_switch_main_menu_tabs_while_shoulders_do() {
         Screen::Hosts,
         "trigger + pointer click must stay on PCs"
     );
+}
+
+/// Both questions about a game on another device say what happens to the stream there.
+#[test]
+fn a_question_about_another_devices_game_says_what_happens_there() {
+    let mut f = every_state()
+        .into_iter()
+        .find(|s| s.name == "paired")
+        .unwrap()
+        .frames();
+    let host = f.hosts.list[0].id;
+    let drawn = |f: &mut Frames, dialog: Dialog| {
+        f.l.dialog = dialog;
+        f.settle();
+        f.drawn.join("\n")
+    };
+    for (join, second) in [(false, "Stream here too"), (true, "Join")] {
+        let text = drawn(
+            &mut f,
+            Dialog::ContinueHere {
+                host,
+                app: 7,
+                resume: true,
+                name: "Hades".into(),
+                device: "TV".into(),
+                join,
+            },
+        );
+        assert!(text.contains("Hades is playing on TV"), "{text}");
+        assert!(text.contains("ends the stream on TV"), "{text}");
+        assert!(text.contains(&format!("{second} ")), "{text}");
+    }
+    let replace = |played_on: Option<String>| Dialog::ConfirmReplace {
+        app: "Celeste".into(),
+        running: "Hades".into(),
+        played_on,
+    };
+    let text = drawn(&mut f, replace(Some("TV".into())));
+    assert!(
+        text.contains("Hades is playing on TV. That stream ends"),
+        "{text}"
+    );
+    let text = drawn(&mut f, replace(None));
+    assert!(!text.contains("That stream ends"), "{text}");
 }

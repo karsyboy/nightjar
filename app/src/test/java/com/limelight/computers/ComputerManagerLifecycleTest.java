@@ -4,6 +4,7 @@ import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.net.ConnectivityManager;
 
 import com.limelight.AppView;
 import com.limelight.discovery.DiscoveryService;
@@ -33,6 +34,9 @@ import org.robolectric.Robolectric;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.Implementation;
+import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowConnectivityManager;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.io.IOException;
@@ -84,6 +88,18 @@ public class ComputerManagerLifecycleTest {
         NightjarHostsJni.hostManagerResetForTests();
         HostMetaStores.resetForTests();
         ComputerDatabaseManager.resetForTests();
+    }
+
+    /** A device whose system refuses the default network callback, as WorkManager found on some tablets. */
+    @Implements(ConnectivityManager.class)
+    public static class RefusingConnectivity extends ShadowConnectivityManager {
+        static int asked;
+
+        @Implementation
+        @Override protected void registerDefaultNetworkCallback(ConnectivityManager.NetworkCallback callback) {
+            asked++;
+            throw new SecurityException("Package android does not belong to 10123");
+        }
     }
 
     private static void seedHost(ComputerDetails computer) {
@@ -201,6 +217,25 @@ public class ComputerManagerLifecycleTest {
     }
 
     @Test
+    @Config(shadows = RefusingConnectivity.class)
+    public void aRefusedNetworkCallbackLeavesThePcListWorking() {
+        ComputerDetails stored = new ComputerDetails();
+        stored.uuid = "kept-host";
+        stored.name = "DESKTOP-2";
+        seedHost(stored);
+        RefusingConnectivity.asked = 0;
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        try {
+            assertTrue(RefusingConnectivity.asked > 0);
+            ComputerManagerService.ComputerManagerBinder binder =
+                    (ComputerManagerService.ComputerManagerBinder) controller.get().onBind(null);
+            assertEquals("DESKTOP-2", binder.getComputer("kept-host").name);
+        } finally {
+            controller.destroy();
+        }
+    }
+
+    @Test
     public void aNameGivenToAPcSurvivesPollsThatRenameTheHost() {
         ComputerDetails stored = new ComputerDetails();
         stored.uuid = "named-host";
@@ -256,6 +291,32 @@ public class ComputerManagerLifecycleTest {
             } finally {
                 controller.destroy();
             }
+        }
+    }
+
+    @Test
+    public void persistedSiblingHasTheSameIdentityInTheDatabaseAndLiveManager() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        Files.writeString(context.getFilesDir().toPath().resolve("hosts.json"),
+                "[{\"unique_id\":\"pc#48989\",\"name\":\"PC\",\"nightjar_sibling_of\":\"pc\","
+                        + "\"address\":\"192.0.2.1\",\"http_port\":48989}]");
+        ComputerDatabaseManager db = new ComputerDatabaseManager(context);
+        try {
+            ComputerDetails stored = db.getComputerByUUID("pc#48989");
+            assertEquals("pc", stored.serverId());
+            db.updateComputer(stored);
+        } finally {
+            db.close();
+        }
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        try {
+            ComputerManagerService.ComputerManagerBinder binder =
+                    (ComputerManagerService.ComputerManagerBinder) controller.get().onBind(null);
+            ComputerDetails live = binder.getComputer("pc#48989");
+            assertEquals("pc#48989", live.uuid);
+            assertEquals("pc", live.serverId());
+        } finally {
+            controller.destroy();
         }
     }
 
@@ -316,7 +377,8 @@ public class ComputerManagerLifecycleTest {
                 service.transport.reply("tower", "wake", NativeApiFixtures.ok("{\"revision\":1,\"targets\":["
                         + "{\"mac\":\"02:e0:4c:68:00:01\",\"broadcasts\":[\"10.0.0.255\"]}]}"));
                 assertTrue(service.addComputerBlocking(initial));
-                binder.setServerCertificate("tower", srv.serverCert().getEncoded());
+                String selection = binder.pairingSelection(binder.getComputer("tower"));
+                assertTrue(binder.savePairing(selection, srv.serverCert().getEncoded()));
                 CountDownLatch online = new CountDownLatch(1);
                 binder.startPolling(details -> {
                     if ("tower".equals(details.uuid) && details.state == ComputerDetails.State.ONLINE

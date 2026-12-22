@@ -12,12 +12,18 @@ Start with both devices on the same local network. Connect the PC by Ethernet if
 1. **Prepare the PC.** Start the host, open its web UI and check that the game is in its app list.
 2. **Install Nightjar.** Choose the [package for your device](../README.md#install). On macOS, drag Nightjar to Applications and [allow it to open](../protocol/desktop/README.md#install). See the [Steam Deck guide](steam-deck.md) for Game Mode and Flatpak.
 3. **Find the PC.** Select the PC in Nightjar. If it is missing, choose **Add PC** and enter its local IP address or host name. Use the address of the PC running the host. The address `127.0.0.1` always refers to the device you are using.
-4. **Pair.** Enter Nightjar’s PIN in the host’s pairing page on the PC. With Rubylight, you can also use **Add PC → Scan QR code** on Android or **Paste link** on desktop. The code and link are on Rubylight’s **Devices** page. Check [pairing and permissions](pairing.md) for other methods.
+4. **Pair.** Enter Nightjar’s PIN in the host’s pairing page on the PC. With Rubylight, you can also use **Add PC → Scan QR code** on Android, iPhone and iPad or **Paste link** on desktop. The code and link are under **Devices → Pair a device** in Rubylight’s console. Check [pairing and permissions](pairing.md) for other methods.
 5. **Play.** Select a game on Home or in the PC library. If the host offers **Desktop**, try it first to check the picture, sound and input. For a refused launch, check that the host allows your device to list, view and launch apps and use the controls you need.
 
 Start with the recommended settings. If the picture stutters, try 1080p at 60 fps with HDR off and check the [performance overlay](video-and-latency.md#performance-overlay). Raise one setting at a time. If a change seems to have no effect, check [which value the stream uses](settings.md#which-value-a-stream-uses).
 
 The pairing guide shown on first launch can be skipped and reopened from **Pairing help** on the empty PC list. The **?** button opens the built-in help, which works offline.
+
+## Use a lower bitrate on Wi-Fi
+
+Keep the wired bitrate in your main settings or active profile. Under **Settings → Profiles**, create a profile with just a lower **Bitrate**. Turn on **Choose by network** on Android or **Choose automatically** on desktop and assign it to **Other Wi-Fi**. If you have saved home networks, assign it to **Home Wi-Fi** too.
+
+Nightjar picks a profile when you start a stream. Ethernet uses the active profile or main settings. Metered Wi-Fi follows the mobile rule on both clients, as does metered Ethernet on desktop. If the bitrate stays the same, check for a [display, PC or game override](settings.md#which-value-a-stream-uses).
 
 ## Your PC library
 

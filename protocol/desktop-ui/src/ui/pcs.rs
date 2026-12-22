@@ -6,6 +6,7 @@ use super::first_run::first_run_of;
 use super::*;
 use super::{glass, spring};
 use egui::Shape;
+use nightjar_policy::away::{Advice, Readiness};
 use nightjar_policy::internet_path::InternetPath;
 
 mod glyph;
@@ -18,12 +19,8 @@ const ACTION_H: f32 = 48.0;
 const HOVER_RISE: f32 = 2.0;
 /// Where the PCs' cards start below the page's title.
 const TITLE_GAP: f32 = 18.0;
-/// Art on a PC's screen sits a little below its middle, where a cover's picture is.
-const FACE_ART_Y: f32 = 0.58;
-/// iPhone Duo: the middle of the picture in the PC's own covers (Desktop, Steam), from their top,
-/// and how much smaller they are than art that fills the screen's width.
+/// Centre of the icon and label in a PC-generated cover, measured from its top.
 const APP_ART_Y: f32 = 0.41;
-const APP_ART_SCALE: f32 = 0.82;
 /// What is left out at each side of such a cover: at its very edge the far side is mixed in.
 const APP_ART_SIDE: f32 = 0.015;
 /// An asleep PC's dark screen, what the stage shows through it.
@@ -204,11 +201,59 @@ pub(super) fn pc_line_of(host: &Host) -> PcLine {
     }
 }
 
+/// What to do about a PC that cannot be reached from the network this device is on.
+fn away_advice_words(advice: Advice) -> &'static str {
+    match advice {
+        Advice::SetUpAtHome => tr(
+            "This device isn’t on this PC’s network, and the PC isn’t set up for playing away from home yet. Once you’re home, open Play away from home for this PC in Nightjar.",
+        ),
+        Advice::CheckVpn => tr(
+            "This device isn’t on this PC’s network. If you use a VPN such as Tailscale, turn it on here and check that it’s running on the PC.",
+        ),
+        Advice::TurnOnHere => tr(
+            "This device isn’t on this PC’s network. Turn on Play over the internet in Nightjar’s settings to reach it from here.",
+        ),
+        Advice::PcSilent => tr(
+            "The PC didn’t answer over the internet. It may be off, asleep or without internet. Wake it or have it turned on, then check again.",
+        ),
+        Advice::NetworkBlocks => tr(
+            "No direct connection to the PC is possible from this network. Try another network or a phone’s hotspot, or use a VPN such as Tailscale.",
+        ),
+    }
+}
+
+/// Whether a PC is set up for playing away from home, and the step that is left if not.
+pub(super) fn away_readiness_words(readiness: Readiness) -> &'static str {
+    match readiness {
+        Readiness::Ready => tr(
+            "Ready to play away from home: Nightjar reaches this PC over the internet by itself while the PC is on. Try it once from another network before you need it.",
+        ),
+        Readiness::TurnOnHere => tr(
+            "This PC can be reached over the internet, but that’s off on this device. Turn on Play over the internet in Nightjar’s settings.",
+        ),
+        Readiness::TurnOnPc => tr(
+            "One step is left on the PC: turn on Play over the internet in its web UI, under All settings › Network, and restart its streaming app. Then open Nightjar once at home.",
+        ),
+        Readiness::ConnectAtHome => tr(
+            "Almost ready: open Nightjar once on your home network while the PC is on. After that, this device can reach the PC from other networks.",
+        ),
+        Readiness::NotOffered => tr(
+            "This PC’s streaming app doesn’t offer Play over the internet. To play away from home, use a VPN such as Tailscale on the PC and on this device.",
+        ),
+        Readiness::AddressChosen => tr(
+            "Not ready yet: Nightjar only tries the address you chose for this PC, and that one works only at home. Set Connection address to Automatic.",
+        ),
+    }
+}
+
 /// PC cards and menus give a next step. The worker's exact error belongs in View details.
 pub(super) fn offline_guidance(host: &Host) -> Option<&'static str> {
     (host.reach == Reach::Offline && !host.checking).then(|| {
         if host.paired() {
-            tr("Check that the PC is awake, connected and running its streaming app.")
+            host.away_advice.map_or(
+                tr("Check that the PC is awake, connected and running its streaming app."),
+                away_advice_words,
+            )
         } else {
             tr("Check the PC’s address and make sure its streaming app is running.")
         }
@@ -243,26 +288,21 @@ impl PcLine {
     }
 }
 
-/// The part of art of size `art` a PC's screen shows: all it can, a little below the art's middle.
-pub(super) fn face_uv(art: Vec2, face: Vec2) -> Rect {
-    let uv = cover_uv(art, face);
-    let spare = 1.0 - uv.height();
-    uv.translate(vec2(0.0, spare * FACE_ART_Y - uv.top()))
+/// Fit an entire poster or landscape image on the PC screen.
+fn fitted_cover(art: Vec2, face: Rect) -> Rect {
+    let scale = (face.width() / art.x).min(face.height() / art.y);
+    Rect::from_center_size(face.center(), art * scale)
 }
 
-/// iPhone Duo: a cover the PC made itself ([`is_plain_cover`]), smaller and with its picture in the
-/// middle, so [`face_uv`] does not cut its top off. These covers are a plain ground around an icon
-/// and a name: the ground at the cover's sides goes on to the screen's. The parts of the screen
-/// `face`, each with the part of the art it shows, the cover itself last.
+/// Fit the icon and up to two lines of text into a square in the middle. Extend only
+/// the plain edges of the background to fill the rest of the monitor or Home banner.
 fn app_face(art: Vec2, face: Rect) -> [(Rect, Rect); 3] {
-    let whole = cover_uv(art, vec2(APP_ART_SCALE * face.width(), face.height()));
+    let width = face.height().min(0.82 * face.width());
+    let middle = Rect::from_center_size(face.center(), vec2(width, face.height()));
+    let whole = cover_uv(art, middle.size());
     let mut uv = Rect::from_center_size(whole.center(), whole.size() * (1.0 - 2.0 * APP_ART_SIDE));
     let top = (APP_ART_Y - uv.height() / 2.0).clamp(0.0, 1.0 - uv.height());
     uv = uv.translate(vec2(0.0, top - uv.top()));
-    let middle = Rect::from_center_size(
-        face.center(),
-        vec2(APP_ART_SCALE * face.width(), face.height()),
-    );
     let x = face.center().x;
     let edge = |u: f32| Rect::from_min_max(pos2(u, uv.top()), pos2(u, uv.bottom()));
     [
@@ -278,20 +318,18 @@ fn app_face(art: Vec2, face: Rect) -> [(Rect, Rect); 3] {
     ]
 }
 
-/// Whether the upright cover of size `art` is one the PC made itself, an icon over a name: that of
-/// an app no store sells, such as Desktop, or the one a Steam game without art gets. That one is
-/// 3:4, Steam's own are 2:3.
-fn is_plain_cover(host: &Host, app: i32, art: Vec2) -> bool {
-    let game = host
-        .library()
-        .and_then(|l| l.games.iter().find(|g| g.app_id as i32 == app));
-    art.y > art.x
-        && game.is_some_and(|g| match &g.store {
-            None => true,
-            Some(store) => {
-                store.source.eq_ignore_ascii_case("steam") && (art.x / art.y - 0.75).abs() < 0.01
-            }
-        })
+pub(super) fn paint_app_cover(
+    out: &mut Vec<Shape>,
+    ctx: &egui::Context,
+    face: Rect,
+    r: f32,
+    texture: &egui::TextureHandle,
+    tint: Color32,
+) {
+    let [left, right, middle] = app_face(texture.size_vec2(), face);
+    for ((part, uv), radius) in [(left, r), (right, r), (middle, 0.0)] {
+        glass::image(out, ctx, part, radius, texture.id(), uv, tint);
+    }
 }
 
 /// Keeps a point inside a rounded rect: the nearest point of it, for a point outside.
@@ -398,20 +436,30 @@ fn monitor(
         let reveal = ctx.animate_bool_with_time(reveal_id, true, seconds);
         let tint = Color32::WHITE.gamma_multiply(reveal);
         let size = texture.size_vec2();
-        if safe_area::duo(ctx).is_some() && game.is_some_and(|app| is_plain_cover(host, app, size))
-        {
-            let [left, right, middle] = app_face(size, face);
-            for ((part, uv), r) in [(left, r), (right, r), (middle, 0.0)] {
-                glass::image(out, ctx, part, r, texture.id(), uv, tint);
-            }
+        if crate::ambient::is_app_cover(ctx, texture) {
+            paint_app_cover(out, ctx, face, r, texture, tint);
         } else {
+            // The cover worker already supplies the blurred colours for the sides.
+            if !flat && let Some(back) = game.and_then(|app| host.ambient.get(&app)) {
+                glass::image(
+                    out,
+                    ctx,
+                    face,
+                    r,
+                    back.id(),
+                    cover_uv(back.size_vec2(), face.size()),
+                    tint,
+                );
+            }
+            let poster = fitted_cover(size, face);
+            let inset = (face.size() - poster.size()).max_elem() * 0.5;
             glass::image(
                 out,
                 ctx,
-                face,
-                r,
+                poster,
+                (r - inset).max(0.0),
                 texture.id(),
-                face_uv(size, face.size()),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                 tint,
             );
         }
@@ -975,6 +1023,8 @@ impl Launcher {
             )),
             _ => None,
         };
+        // The card's options also open from its smaller buttons, as the hint beside them says.
+        let mut asked = None;
         // A host update keeps priority in a narrow footer. The menu always has
         // the same scoped route for cards without room for a dedicated shortcut.
         let gear = more_rect.translate(vec2(-ACTION_H - space::S, 0.0));
@@ -999,9 +1049,7 @@ impl Launcher {
             let mut whole_settings = settings.clone();
             whole_settings.rect = slot;
             self.focus_item(&whole_settings, &format!("pc-settings:{}", host.id), false);
-            if settings.has_focus() {
-                hint_here(ui.ctx(), label);
-            }
+            asked = menu_request_going(ui, &settings, None, label);
             if clicked_for(&settings, (host.id, &host.record.unique_id)) {
                 commands.push(Command::HostSettings(host.id));
             }
@@ -1027,9 +1075,7 @@ impl Launcher {
         whole_more.rect = slot;
         self.focus_item(&whole_more, &format!("options:{}", host.id), false);
         if let Some(ref update_btn) = update_response {
-            if update_btn.has_focus() {
-                hint_here(ui.ctx(), tr("Update host"));
-            }
+            asked = asked.or_else(|| menu_request_going(ui, update_btn, None, tr("Update host")));
             if update_btn.clicked()
                 && let Some(version) = update_offer
             {
@@ -1048,7 +1094,8 @@ impl Launcher {
             host_clicked(host, self.settings.quick_resume, commands);
         }
         let anchor = menu_request(ui, &card, Some(&more))
-            .or_else(|| menu_request(ui, &action_response, None));
+            .or_else(|| menu_request(ui, &action_response, None))
+            .or(asked);
         if action_response.has_focus() {
             hint_here(ui.ctx(), action.words());
         }
@@ -1151,6 +1198,8 @@ pub struct OpenDvrClips {
     pub error: Option<String>,
     pub action_error: Option<String>,
     pub done: Option<String>,
+    /// The clip `done` tells of, when it was saved on this device.
+    pub saved: Option<std::path::PathBuf>,
     sender: std::sync::mpsc::Sender<ClipAnswer>,
     answers: std::sync::mpsc::Receiver<ClipAnswer>,
 }
@@ -1191,6 +1240,7 @@ impl DvrClips {
             error: None,
             action_error: None,
             done: None,
+            saved: None,
             sender,
             answers,
         });
@@ -1291,6 +1341,7 @@ impl DvrClips {
         });
         open.action_error = None;
         open.done = None;
+        open.saved = None;
         let (source, sender, waker) =
             (open.source.clone(), open.sender.clone(), open.waker.clone());
         if let Err(e) = std::thread::Builder::new()
@@ -1322,6 +1373,7 @@ impl DvrClips {
         open.deleting_id = Some(id.clone());
         open.action_error = None;
         open.done = None;
+        open.saved = None;
         let (source, sender, waker) =
             (open.source.clone(), open.sender.clone(), open.waker.clone());
         if let Err(e) = std::thread::Builder::new()
@@ -1392,8 +1444,12 @@ impl DvrClips {
                     }
                     match result {
                         Ok((saved_path, _)) => {
-                            let msg = trf(en("Saved clip to {}"), &[&saved_path.display()]);
+                            let msg = trf(
+                                en("Saved clip to {}"),
+                                &[&nightjar_desktop_config::shown_path(&saved_path)],
+                            );
                             open.done = Some(msg.clone());
+                            open.saved = Some(saved_path);
                             open.action_error = None;
                             toast = Some(msg);
                         }
@@ -1610,6 +1666,10 @@ mod tests {
         }
         assert!(save_toast.is_some());
         assert_eq!(src.downloaded.lock().unwrap().len(), 1);
+        assert_eq!(
+            browser.state_for(7).unwrap().saved,
+            Some(src.downloaded.lock().unwrap()[0].1.clone())
+        );
 
         browser.delete_clip(7, clip.id.clone());
         let mut del_toast = None;
@@ -1622,6 +1682,10 @@ mod tests {
         }
         assert!(del_toast.is_some());
         assert!(browser.state_for(7).unwrap().clips.is_empty());
+        assert!(
+            browser.state_for(7).unwrap().saved.is_none(),
+            "no Share beside \"Clip deleted.\""
+        );
         assert_eq!(src.deleted.lock().unwrap().as_slice(), &[clip.id]);
 
         // Leaving Host Details closes the browser cleanly.
@@ -1670,7 +1734,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// iPhone Duo: Desktop's and Steam's covers, as the PC makes them (600 x 800), show whole icons
+    /// Desktop's and Steam's covers, as the PC makes them (600 x 800), show whole icons
     /// and names with room above and below, and the cover covers the side parts' round inner corners.
     #[test]
     fn an_apps_cover_shows_its_whole_picture_in_the_middle_of_the_screen() {
@@ -1704,22 +1768,15 @@ mod tests {
     }
 
     #[test]
-    fn a_screen_shows_art_a_little_below_its_middle_and_never_outside_it() {
-        // A 3:4 cover on a screen of 1:0.62: the height is what gets cut.
-        let uv = face_uv(vec2(300.0, 400.0), vec2(132.0, 82.0));
-        assert!(
-            uv.left().abs() < 1e-3 && (uv.right() - 1.0).abs() < 1e-3,
-            "{uv:?}"
-        );
-        let spare = 1.0 - uv.height();
-        assert!((uv.top() - spare * FACE_ART_Y).abs() < 1e-3, "{uv:?}");
-        assert!(uv.bottom() <= 1.0 + 1e-3);
-        // Wide art fills the height whatever the place: nothing to shift.
-        let wide = face_uv(vec2(1600.0, 400.0), vec2(132.0, 82.0));
-        assert!(
-            wide.top().abs() < 1e-3 && (wide.bottom() - 1.0).abs() < 1e-3,
-            "{wide:?}"
-        );
+    fn a_pc_screen_fits_posters_and_wide_app_art_without_stretching() {
+        let face = Rect::from_min_size(pos2(10.0, 20.0), vec2(132.0, 82.0));
+        for size in [vec2(400.0, 600.0), vec2(1600.0, 400.0), Vec2::splat(300.0)] {
+            let poster = fitted_cover(size, face);
+            assert!(face.contains_rect(poster));
+            assert_eq!(poster.center(), face.center());
+            assert!(poster.width() == face.width() || poster.height() == face.height());
+            assert!((poster.aspect_ratio() - size.x / size.y).abs() < 1e-4);
+        }
     }
 
     #[test]

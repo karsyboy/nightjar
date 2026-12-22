@@ -511,7 +511,15 @@ pub(super) fn draw_video_sections(
         &["hdr"],
         "HDR",
         "Enables HDR for brighter highlights and wider color. Requires an HDR display and HDR enabled on the PC.",
-        |ui, s| toggle(ui, &mut s.hdr),
+        |ui, s| {
+            let response = toggle(ui, &mut s.hdr);
+            // Turned on by hand is more than Recommended's Auto: a stream that cannot show HDR
+            // says why instead of going on in SDR (`app_types::hdr_is_auto`).
+            if response.changed() && s.hdr {
+                s.simple_hdr = simple::Hdr::Off;
+            }
+            response
+        },
     );
     if rows.ios {
         rows.when(s.hdr);
@@ -724,7 +732,7 @@ pub(super) fn draw_video_sections(
                     if button.clicked() {
                         ctx.open_color_lut = true;
                     }
-                    ctx.links.push(("color-lut-link", button.clone()));
+                    ctx.links.push((COLOR_LUT_LINK, button.clone()));
                     button
                 })
                 .inner
@@ -784,6 +792,15 @@ pub(super) fn draw_video_sections(
         "Frame Warp",
         "Shifts the latest frame during mouse or right-stick camera turns for instant visual response. Requires PC support.",
         |ui, s| toggle(ui, &mut s.frame_warp),
+    );
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["motion_cover"],
+        "Smooth over lost frames",
+        "When frames are lost, the last one keeps moving with the camera instead of freezing. Characters hold their pose and the edges may blur. Requires PC support.",
+        |ui, s| toggle(ui, &mut s.motion_cover),
     );
     setting_row(
         ui,
@@ -1113,7 +1130,15 @@ pub(super) fn draw_video_sections(
         rows,
         &["frame_pacing"],
         "Frame pacing",
-        "Lowest latency shows frames immediately with V-Sync off, or at the next refresh with V-Sync on. Balanced paces to the stream’s frame rate using the newest frame. Smoothest queues frames in order for steadier motion with extra delay.",
+        if cfg!(windows) {
+            en(
+                "Balanced, the default, gives each frame its own refresh for more even motion, up to half a screen refresh later (about 8 ms at 60 Hz, 4 ms at 120 Hz). Lowest latency shows frames immediately with V-Sync off, or at the next refresh with V-Sync on. Smoothest queues frames in order for steadier motion with extra delay.",
+            )
+        } else {
+            en(
+                "Lowest latency shows frames immediately with V-Sync off, or at the next refresh with V-Sync on. Balanced paces to the stream’s frame rate using the newest frame. Smoothest queues frames in order for steadier motion with extra delay.",
+            )
+        },
         |ui, s| {
             let before = s.frame_pacing;
             let response = Combo::from_id_salt("frame-pacing")

@@ -14,10 +14,12 @@ import android.os.SystemClock;
 
 import androidx.appcompat.app.AlertDialog;
 
+import com.limelight.computers.Away;
 import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.computers.HostCapabilityCache;
+import com.limelight.computers.RelaySender;
 import com.limelight.console.HomeSettings;
 import com.limelight.console.HostWaker;
 import com.limelight.pin.PinGate;
@@ -50,7 +52,6 @@ import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 /**
  * Trampoline activity resolving home-screen and frontend game shortcuts, waking offline hosts
@@ -133,7 +134,7 @@ public class ShortcutTrampoline extends Activity {
                                 return;
                             }
                             // Don't care about other computers
-                            if (!details.uuid.equalsIgnoreCase(uuidString)) {
+                            if (!uuidString.equals(details.uuid)) {
                                 return;
                             }
 
@@ -178,18 +179,18 @@ public class ShortcutTrampoline extends Activity {
         }
         if (waker == null) {
             waker = new HostWaker(new Handler(Looper.getMainLooper()), task -> new Thread(task, "Wake on LAN").start(),
-                    host -> {
+                    new RelaySender(this, host -> {
                         // A resend already on its way when the shortcut stopped neither wakes nor polls.
                         if (stopped) {
                             return;
                         }
-                        sendWake(host);
-                        // Nor does a send the shortcut stopped during.
-                        if (stopped) {
-                            return;
+                        try {
+                            sendWake(host);
+                        } finally {
+                            // Nor does a send the shortcut stopped during. Without a packet a wake relay may still wake it.
+                            if (!stopped) binder.invalidateStateForComputer(host.uuid);
                         }
-                        binder.invalidateStateForComputer(host.uuid);
-                    }, () -> latest, SystemClock::elapsedRealtime, new HostWaker.Listener() {
+                    }), () -> latest, SystemClock::elapsedRealtime, new HostWaker.Listener() {
                         @Override
                         public void onOnline() {
                             // The poll that saw it online launches.
@@ -199,7 +200,9 @@ public class ShortcutTrampoline extends Activity {
                         public void onTimedOut() {
                             wakeEnded = true;
                             ComputerDetails pc = latest;
-                            fail(getString(R.string.console_wake_timeout, pc == null ? uuidString : pc.displayName()));
+                            String away = Away.wakeHint(ShortcutTrampoline.this, pc);
+                            fail(away != null ? away
+                                    : getString(R.string.console_wake_timeout, pc == null ? uuidString : pc.displayName()));
                         }
 
                         @Override
@@ -211,7 +214,8 @@ public class ShortcutTrampoline extends Activity {
                     });
         }
         if (waker.start() && blockingLoadSpinner != null) {
-            blockingLoadSpinner.setMessage(getString(R.string.wol_waking_pc));
+            String away = Away.wakeHint(this, latest);
+            blockingLoadSpinner.setMessage(away != null ? away : getString(R.string.wol_waking_pc));
         }
     }
 
@@ -425,9 +429,7 @@ public class ShortcutTrampoline extends Activity {
         }
 
         if (uuidString != null && !uuidString.isEmpty()) {
-            try {
-                UUID.fromString(uuidString);
-            } catch (IllegalArgumentException ex) {
+            if (!ShortcutHelper.validHostKey(uuidString)) {
                 showUnreadable();
                 return false;
             }

@@ -27,7 +27,20 @@ use nightjar_desktop_ui::ui::files::FileHost;
 use crate::hosts::{Host, client_for};
 
 /// Local orphan-rule newtype wrapping [`PooledHostClient`] for UI page worker traits.
-pub struct HostClientPage(pub PooledHostClient);
+pub struct HostClientPage(PooledHostClient, String);
+
+impl HostClientPage {
+    fn new(
+        identity: &Arc<ClientIdentity>,
+        record: &crate::config::HostRecord,
+        address: &str,
+    ) -> Result<Self, String> {
+        Ok(Self(
+            client_for(identity, record, address)?,
+            record.server_id().to_owned(),
+        ))
+    }
+}
 
 impl CoopSource for HostClientPage {
     fn coop(&self) -> Result<Coop, Error> {
@@ -116,6 +129,12 @@ impl RemoteProbe for HostClientPage {
 }
 
 impl session_page::Api for HostClientPage {
+    fn server_id(&self) -> &str {
+        &self.1
+    }
+    fn server_info_id(&self) -> Result<String, Error> {
+        Ok(self.0.server_info_https()?.unique_id)
+    }
     fn capabilities(&self) -> Result<Capabilities, Error> {
         self.0.native_capabilities()
     }
@@ -138,7 +157,9 @@ impl session_page::Api for HostClientPage {
 
 impl FileHost for HostClientPage {
     fn capabilities(&self) -> Result<NativeCapabilities, Error> {
-        self.0.native_capabilities_with_files()
+        let caps = self.0.native_capabilities_with_files()?;
+        crate::config::verify_server_id(&self.1, &caps.capabilities.host.unique_id)?;
+        Ok(caps)
     }
 
     fn list(&self) -> Result<FileList, FileError> {
@@ -173,9 +194,7 @@ fn page_client(
     host: &Host,
 ) -> Result<HostClientPage, String> {
     match identity {
-        Some(identity) => {
-            client_for(identity, &host.record, host.connect_address()).map(HostClientPage)
-        }
+        Some(identity) => HostClientPage::new(identity, &host.record, host.connect_address()),
         None => Err(
             tr("Nightjar has no client identity yet. Restart Nightjar and try again.").to_owned(),
         ),
@@ -197,7 +216,7 @@ pub fn start_check(
         Ok(client) => remote.start(
             host.id,
             Arc::new(client),
-            host.record.unique_id.clone(),
+            host.record.server_id().to_owned(),
             waker,
         ),
         Err(error) => remote.fail(host.id, error),
@@ -218,21 +237,34 @@ pub fn start_folders(
 }
 
 /// Destination folder for saved DVR clips: OS Videos/`Nightjar Clips` (falling back to Downloads
-/// when a headless environment exposes no Videos directory).
+/// when a headless environment exposes no Videos directory), or on iPhone and iPad `Clips` in
+/// Nightjar's folder of the Files app.
 pub fn clips_output_dir() -> Result<PathBuf, String> {
-    let base = directories::UserDirs::new()
-        .and_then(|dirs| dirs.video_dir().map(Path::to_path_buf))
-        .or_else(|| {
-            directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
-        })
-        .or_else(nightjar_desktop_config::downloads_dir)
-        .ok_or_else(|| {
-            tr(nightjar_desktop_config::strings::en(
-                "This system names no Videos folder, so clips cannot be saved.",
-            ))
-            .to_owned()
-        })?;
-    Ok(base.join("Nightjar Clips"))
+    let user = directories::UserDirs::new();
+    clips_folder(
+        cfg!(target_os = "ios"),
+        user.as_ref().and_then(|dirs| {
+            dirs.video_dir()
+                .or_else(|| dirs.download_dir())
+                .map(Path::to_path_buf)
+        }),
+        nightjar_desktop_config::downloads_dir(),
+    )
+    .ok_or_else(|| {
+        tr(nightjar_desktop_config::strings::en(
+            "This system names no Videos folder, so clips cannot be saved.",
+        ))
+        .to_owned()
+    })
+}
+
+/// `user`: the user's Videos or Downloads. An iOS app has neither, though `directories` names
+/// folders beside the app's own, where iOS lets nothing be made.
+fn clips_folder(ios: bool, user: Option<PathBuf>, downloads: Option<PathBuf>) -> Option<PathBuf> {
+    if ios {
+        return downloads.map(|folder| folder.join("Clips"));
+    }
+    user.or(downloads).map(|base| base.join("Nightjar Clips"))
 }
 
 /// Command::DvrClips: opens the Host Details Clips browser for `host`, reporting why if it cannot.
@@ -313,7 +345,7 @@ pub fn open_session_page(
     let record = streaming.plan.record.clone();
     let address = record.address.clone();
     let page = session_page::Page::open(
-        move || client_for(&identity, &record, &address).map(HostClientPage),
+        move || HostClientPage::new(&identity, &record, &address),
         waker,
     );
     if let Some(exit) = pending_exit {
@@ -396,6 +428,25 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::hosts::{Hosts, Reach};
+
+    #[test]
+    fn an_ios_clip_goes_where_the_files_app_shows_it() {
+        let folder = |name: &str| Some(PathBuf::from(name));
+        assert_eq!(
+            clips_folder(true, folder("Movies"), folder("Documents")),
+            Some(PathBuf::from("Documents").join("Clips")),
+            "the app may not make a Movies folder beside its own"
+        );
+        assert_eq!(
+            clips_folder(false, folder("Videos"), folder("Downloads")),
+            Some(PathBuf::from("Videos").join("Nightjar Clips"))
+        );
+        assert_eq!(
+            clips_folder(false, None, folder("Downloads")),
+            Some(PathBuf::from("Downloads").join("Nightjar Clips"))
+        );
+        assert_eq!(clips_folder(false, None, None), None);
+    }
 
     struct FakeProbe {
         answer: Mutex<Option<Result<RemoteCheck, Error>>>,
@@ -539,7 +590,7 @@ mod tests {
                 })
                 .expect("a paired host at that address");
         let page = session_page::Page::open(
-            move || client_for(&identity, &record, &address).map(HostClientPage),
+            move || HostClientPage::new(&identity, &record, &address),
             Arc::new(|| {}),
         );
         until("the first answers", || {

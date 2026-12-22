@@ -101,15 +101,18 @@ fn every_shader_fills_and_probes_as_the_cpu_references() {
         "if (k > warpV2.y) break;".to_owned(),
         "float2 step = direction / reach / warp.zw * size;".to_owned(),
         "float2 probe = frameWarpEdgeV2(unfilled - k * step, size, probeFade);".to_owned(),
-        "if (reach <= 0 || any(warp.zw <= 0)) return source;".to_owned(),
+        "if (reach <= 0 || any(warp.zw <= 0)) return false;".to_owned(),
         // The source is always filled, and probed while the row reaches a cell.
         "float2 source = frameWarpEdgeV2(unfilled, size, edgeFade);".to_owned(),
-        "if (warpV2.y > 0) source = frameWarpProbe(unfilled, source, size, shift, edgeFade);".to_owned(),
+        "if (frameWarpHud(source, size)) {".to_owned(),
+        "if (warpV2.y <= 0) return q;".to_owned(),
+        "if (!frameWarpProbe(unfilled, source, size, shift, edgeFade)) return q;".to_owned(),
         // An all-zero `warp` row with zero cross terms draws the picture untouched.
         "if (all(warp == 0) && all(warpV2.zw == 0)) return q;".to_owned(),
     ] {
         assert!(HLSL.contains(&line), "frame_warp.hlsl lacks `{line}`");
     }
+    assert_eq!(HLSL.matches("frameWarpHud(source, size)").count(), 1);
     for gone in ["float2 frameWarpEdge(", "abs(q)", "0.35"] {
         assert!(!HLSL.contains(gone), "frame_warp.hlsl still has `{gone}`");
     }
@@ -344,4 +347,39 @@ fn a_pc_with_an_older_frame_warp_gets_none_and_the_player_is_told_to_update() {
             "{line}"
         );
     }
+}
+
+/// Motion cover asks for itself: with Frame Warp or alone, and only of a PC that offers it.
+#[test]
+fn motion_cover_runs_with_frame_warp_or_without_it() {
+    let pc = |fields: &str| {
+        nightjar_core::http::ServerInfo::parse(
+            &format!(
+                "<root status_code=\"200\"><appversion>7.1.431.-1</appversion>\
+                 <uniqueid>u</uniqueid><state>SUNSHINE_SERVER_FREE</state>\
+                 <currentgame>0</currentgame><PairStatus>1</PairStatus>\
+                 <RustHostVersion>8.0.2</RustHostVersion>{fields}</root>"
+            ),
+            47989,
+        )
+        .unwrap()
+        .capabilities
+    };
+    let both =
+        pc("<FrameWarpProtocol>2</FrameWarpProtocol><MotionCoverVersion>1</MotionCoverVersion>");
+    for (frame_warp, motion_cover) in [(true, true), (true, false), (false, true)] {
+        let settings = Settings {
+            frame_warp,
+            motion_cover,
+            ..Settings::default()
+        };
+        let runs = frame_warp_for(&settings, AppRole::Stream, &both).unwrap();
+        assert_eq!((runs.warps(), runs.covers()), (frame_warp, motion_cover));
+        assert!(frame_warp_for(&settings, AppRole::InputOnly, &both).is_none());
+        let older = pc("<FrameWarpProtocol>2</FrameWarpProtocol>");
+        let runs = frame_warp_for(&settings, AppRole::Stream, &older);
+        assert_eq!(runs.is_some(), frame_warp);
+        assert!(runs.is_none_or(|runs| !runs.covers()));
+    }
+    assert!(frame_warp_for(&Settings::default(), AppRole::Stream, &both).is_none());
 }

@@ -326,6 +326,19 @@ fn freshly_paired_pc_options_prioritise_the_library_and_hide_locked_power_detail
     }
 }
 
+/// The hint offers Options on the gear too, so F2, X and a held OK open them there.
+#[test]
+fn a_pcs_options_open_from_its_gear() {
+    let mut f = paired_menu_state(false).frames();
+    let gear = Id::unique(("pc-action", f.hosts.list[0].id)).with("settings");
+    assert!(f.ctx.read_response(gear).is_some(), "{:?}", f.drawn);
+    f.ctx.memory_mut(|m| m.request_focus(gear));
+    f.settle();
+    assert!(crate::ui::focus_has_options(&f.ctx));
+    f.press(Key::F2);
+    assert!(f.options_open(), "{:?}", f.drawn);
+}
+
 #[test]
 fn power_and_management_go_back_to_the_opener_even_after_a_poll() {
     for opener in [HostOption::Power, HostOption::Manage] {
@@ -384,6 +397,8 @@ fn a_long_offline_error_leaves_room_to_recover_without_a_wake_address() {
 
 #[test]
 fn offline_home_and_game_actions_follow_wake_settings_and_ignore_a_changed_target() {
+    // Where the words fit, the button also says that the game starts.
+    const WAKES: [&str; 2] = ["Wake up the PC and play", "Wake up"];
     for (home, width) in [(true, 1280.0), (false, 1280.0), (false, 500.0)] {
         let mut f = if home {
             home_with_games(1)
@@ -399,7 +414,7 @@ fn offline_home_and_game_actions_follow_wake_settings_and_ignore_a_changed_targe
         f.ctx.memory_mut(|m| m.request_focus(play));
         f.settle();
         assert!(
-            focus_shows(&f, "Try again") && !shows(&f, "Wake up"),
+            focus_shows(&f, "Try again") && !WAKES.iter().any(|w| shows(&f, w)),
             "{home} {width} {:?}",
             f.drawn
         );
@@ -416,7 +431,11 @@ fn offline_home_and_game_actions_follow_wake_settings_and_ignore_a_changed_targe
                 .iter()
                 .any(|c| matches!(c, Command::Wake(_)))
         );
-        assert!(focus_shows(&f, "Wake up"));
+        assert!(
+            WAKES.iter().any(|w| focus_shows(&f, w)),
+            "{home} {width} {:?}",
+            f.drawn
+        );
         assert!(
             f.press(Key::Enter)
                 .iter()

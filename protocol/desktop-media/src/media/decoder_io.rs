@@ -25,7 +25,7 @@ pub(super) fn packet_buffer_size(needed: usize) -> usize {
 
 unsafe extern "C" {
     /// libavutil/buffer.h (FFmpeg 5 and newer take the size as `size_t`); not in the bindings.
-    fn av_buffer_create(
+    pub(super) fn av_buffer_create(
         data: *mut u8,
         size: usize,
         free: Option<unsafe extern "C" fn(*mut c_void, *mut u8)>,
@@ -35,7 +35,7 @@ unsafe extern "C" {
 }
 
 /// `AV_BUFFER_FLAG_READONLY`: FFmpeg copies a packet of such a buffer before it would write to it.
-const BUFFER_READ_ONLY: c_int = 1;
+pub(super) const BUFFER_READ_ONLY: c_int = 1;
 
 // A frame's own padding covers what FFmpeg may read past a packet.
 const _: () = assert!(FRAME_PADDING >= AV_INPUT_BUFFER_PADDING_SIZE as usize);
@@ -54,15 +54,7 @@ unsafe extern "C" fn release_lent(opaque: *mut c_void, _data: *mut u8) {
 /// is copied instead.
 pub(super) fn lend_packet(bytes: &FrameBytes, data: &[u8], padding: usize) -> Option<*mut AVBufferRef> {
     let padded = bytes.padded();
-    if data.is_empty() {
-        return None;
-    }
-    let start = (data.as_ptr() as usize).checked_sub(padded.as_ptr() as usize)?;
-    let end = start.checked_add(data.len())?;
-    let zeros = padded.get(end..end.checked_add(padding)?)?;
-    if zeros.iter().any(|&byte| byte != 0) {
-        return None;
-    }
+    packet_in(bytes, data, padding)?;
     let raw = bytes.clone().into_raw();
     // SAFETY: the buffer spans the frame's bytes and padding, which the reference given as its
     // opaque pointer keeps alive and unwritten until `release_lent` lets it go. FFmpeg calls that
@@ -76,6 +68,25 @@ pub(super) fn lend_packet(bytes: &FrameBytes, data: &[u8], padding: usize) -> Op
         return None;
     }
     Some(buffer)
+}
+
+/// Reborrow the packet from its immutable owner after checking the range and decoder padding.
+pub(super) fn packet_in<'a>(
+    bytes: &'a FrameBytes,
+    data: &[u8],
+    padding: usize,
+) -> Option<&'a [u8]> {
+    let padded = bytes.padded();
+    if data.is_empty() {
+        return None;
+    }
+    let start = (data.as_ptr() as usize).checked_sub(padded.as_ptr() as usize)?;
+    let end = start.checked_add(data.len())?;
+    let zeros = padded.get(end..end.checked_add(padding)?)?;
+    if zeros.iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    padded.get(start..end)
 }
 
 /// An Annex B access unit without the zero bytes after its last NAL unit (trailing_zero_8bits,
@@ -121,6 +132,11 @@ impl VideoDecoder {
         if !self.refused() || std::mem::replace(&mut self.told, true) {
             return None;
         }
+        if self.is_prime() {
+            // PRIME requires hardware. It never switched to software under M2M's name.
+            eprintln!("nightjar: HEVC DRM PRIME refused the stream, trying V4L2 M2M");
+            return Some(&self.name);
+        }
         self.name = refused_name(&self.name, self.hardware);
         eprintln!("nightjar: FFmpeg cannot decode this stream with {} after all: {}", self.hardware.label(), self.name);
         Some(&self.name)
@@ -140,10 +156,38 @@ impl VideoDecoder {
         copy_or_drop_map(&mut map, &mut self.cuda_fallback, |_| Err(why.to_owned()));
     }
 
+    /// The Pi request hwaccel shares the V4L2 preference, but runs synchronously
+    /// inside FFmpeg's HEVC decoder, before the separate M2M decoder.
+    pub(crate) fn is_prime(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self._format.hardware == AV_PIX_FMT_DRM_PRIME;
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     /// Whether pictures come out of it on their own time, not the frame they were sent with: the
     /// V4L2 M2M decoders answer "no picture yet" while the driver still takes input.
     pub fn asynchronous(&self) -> bool {
-        self.hardware == Hardware::V4l2m2m
+        self.hardware == Hardware::V4l2m2m && !self.is_prime()
+    }
+
+    /// Takes the device this V4L2 M2M decoder just opened, `before` being the ones open until then.
+    #[cfg(target_os = "linux")]
+    pub(super) fn find_device(&mut self, before: &[i32]) {
+        self.device = super::picture_wait::opened_device(before, &super::picture_wait::open_devices());
+        if self.device.is_none() {
+            eprintln!(
+                "nightjar: the device of {} is not known: asking for its pictures every {} us",
+                self.name,
+                super::picture_wait::ASYNC_POLL_US
+            );
+        }
+    }
+
+    /// The waits between two `receive` calls for the picture of the frame just sent, for a decoder
+    /// that is [`Self::asynchronous`].
+    pub fn picture_wait(&self) -> super::PictureWait {
+        super::PictureWait::new(self.device)
     }
 
     /// Whether its pictures hold a surface of the decoder's fixed pool until they are dropped
@@ -151,6 +195,8 @@ impl VideoDecoder {
     /// itself needs. NVDEC's are copied out, and a refused decoder's are in memory.
     pub fn pooled(&self) -> bool {
         match self.hardware {
+            #[cfg(target_os = "linux")]
+            Hardware::V4l2m2m if self.is_prime() => !self.refused(),
             Hardware::D3d11(_) | Hardware::Vaapi | Hardware::Vulkan(_) => !self.refused(),
             _ => false,
         }
@@ -234,6 +280,7 @@ impl VideoDecoder {
     pub fn route(&self) -> &'static str {
         match self.hardware {
             Hardware::Vaapi if self.vulkan_map.is_some() => "mapped into the renderer's Vulkan images",
+            Hardware::V4l2m2m if self.dmabuf.is_some() => "DRM PRIME for KMS",
             Hardware::Vaapi if self.dmabuf.is_some() => "imported as DMA-BUFs",
             Hardware::Vulkan(_) => "Vulkan images on the renderer's device",
             Hardware::D3d11(_) => "D3D11 textures on the renderer's device",
@@ -289,9 +336,13 @@ impl VideoDecoder {
         false
     }
 
-    /// Hands VAAPI pictures to the presenter as DMA-BUFs instead of CPU mappings, and says whether
-    /// it does: only a VAAPI decoder on Linux.
+    /// Hands supported hardware pictures to the presenter as DMA-BUFs.
     pub fn export_dmabuf(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.is_prime() {
+            self.dmabuf = Some(Default::default());
+            return true;
+        }
         // Linux and macOS (unix): enables DMA-BUF export on VAAPI decoders.
         #[cfg(unix)]
         if self.hardware == Hardware::Vaapi {
@@ -332,7 +383,7 @@ impl VideoDecoder {
     fn send_packet(&mut self, data: &[u8], pts: i64) -> i32 {
         // The rav1d floor (AV1 software rung, no FFmpeg decoder): the same seam, its own send.
         if let Some(sw) = &mut self.sw {
-            return sw.send(data, pts);
+            return sw.send(data, pts, self.lent.as_ref());
         }
         let data = if self.trims_padding { access_unit(data) } else { data };
         let Ok(length) = i32::try_from(data.len()) else {
@@ -426,6 +477,38 @@ impl VideoDecoder {
         received
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn receive_prime(
+        &mut self,
+        mut frame: Frame,
+        synced: &mut Option<std::time::Instant>,
+    ) -> Received {
+        // A failed request can still return a descriptor. Never export or transfer
+        // its contents, including during the probe. Request a clean key frame.
+        if frame.corrupt() {
+            return Received::Error;
+        }
+        let raw = frame.raw.expect("FFmpeg returned a picture");
+        let decline = self.dmabuf.as_ref()
+            .filter(|d| !d.load(std::sync::atomic::Ordering::Relaxed));
+        // SAFETY: FFmpeg has finished the request and the export drops before the frame.
+        let why = match unsafe { crate::dmabuf::prime_export(raw.as_ref(), decline) } {
+            Ok(Some(export)) => {
+                *synced = Some(std::time::Instant::now());
+                frame.dmabuf = Some(Box::new(export));
+                return Received::Frame(frame);
+            }
+            Ok(None) => match frame.map_to_memory() {
+                Some(memory) => return Received::Frame(memory),
+                None => "NV12 transfer failed",
+            },
+            Err(why) => why,
+        };
+        eprintln!("nightjar: HEVC DRM PRIME {why}, changing decoder");
+        self.refused = true;
+        Received::Error
+    }
+
     /// `receive`, setting `decoded` once FFmpeg has handed over a picture and `synced` once a
     /// synchronous GPU-decode barrier (`vaSyncSurface`) completes.
     fn receive_picture(
@@ -473,6 +556,10 @@ impl VideoDecoder {
             *decoded = Some(std::time::Instant::now());
             let format = (*raw.as_ptr()).format;
             self.refused |= refused_by(self._format.hardware, format);
+            #[cfg(target_os = "linux")]
+            if self.is_prime() {
+                return self.receive_prime(frame, synced);
+            }
             if format == AV_PIX_FMT_VAAPI {
                 // Linux and macOS (unix): export VAAPI surface as DMA-BUF when OpenGL import is active.
                 #[cfg(unix)]

@@ -1385,6 +1385,12 @@ type = "String"
 value = "checkbox_frame_warp"
 
 [[android_const]]
+name = "MOTION_COVER_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_motion_cover"
+
+[[android_const]]
 name = "RTX_HDR_PREF_STRING"
 vis = "package"
 type = "String"
@@ -1427,6 +1433,12 @@ type = "String"
 value = "checkbox_audio_passthrough"
 
 [[android_const]]
+name = "AUDIO_PASSTHROUGH_FORMAT_PREF_STRING"
+vis = "package"
+type = "String"
+value = "list_audio_passthrough_format"
+
+[[android_const]]
 name = "MUTE_AUDIO_PREF_STRING"
 vis = "package"
 type = "String"
@@ -1437,6 +1449,12 @@ name = "MUTE_ON_FOCUS_LOSS_PREF_STRING"
 vis = "package"
 type = "String"
 value = "checkbox_mute_on_focus_loss"
+
+[[android_const]]
+name = "DURING_CALLS_PREF_STRING"
+vis = "package"
+type = "String"
+value = "list_during_calls"
 
 [[android_const]]
 name = "DUAL_SCREEN_PREF_STRING"
@@ -2311,6 +2329,16 @@ desktop_key = "frame_warp"
 advice = "Off by default. Turn on to see a mouse or right-stick camera turn on the next refresh of this screen: each picture is shifted by the turn the PC has not drawn yet, and the game's HUD stays in place. Needs a host that offers Frame Warp (Rubylight); the host learns each game first, so the overlay reads learning until it locks. It draws through Vulkan (Android 10 and a GPU with Vulkan 1.1) or else OpenGL ES without upscaling, which adds a render pass; PyroWave streams draw it in their own renderer, with their upscaling and HDR. Off for HDR without Vulkan and for Full chroma, with a message. A Dolby Vision screen streams HDR10 with it on, since its Dolby Vision decoder cannot feed a drawn picture. The shift is a translation: right for a turn, approximate near the edges at wide fields of view, and not used for movement."
 
 [[android_setting]]
+key = "checkbox_motion_cover"
+category = "category_basic_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+desktop_key = "motion_cover"
+advice = "Off by default. Turn on for a Wi-Fi or mobile link that loses frames now and then: the last whole frame goes on moving with the game's camera until the next one arrives, instead of standing still. The PC (Rubylight) sends how the camera moved, about 50 kbit/s more. A turn or a sidestep looks right for up to a quarter of a second; a walking figure keeps its pose, and what comes into view at the edges is filled in blurred. It needs the GPU path, as Frame Warp does, and works with it or alone."
+
+[[android_setting]]
 key = "list_rtx_hdr"
 category = "category_basic_settings"
 tier = "more"
@@ -2427,7 +2455,7 @@ kind = "bool"
 xml_default = "true"
 scope = "global"
 desktop_key = "fractional_vsync"
-advice = "On by default. On a display at 2 to 4 times the stream's frame rate (60 fps on 120 Hz), with V-Sync on and no active VRR, shows every frame for the same number of refreshes. The desktop holds each picture until the refresh that opens its turn and gives its present to the swap chain just after it, with the phase lock aimed at that present lead; on Android each Lowest latency frame is stamped for its turn and the phase lock aims at the turn. Holding adds ~6-16 ms of presentation delay on 60 fps at 120 Hz and has zero delay or overhead on 1:1 or non-multiple streams; turn it off for lowest delay on 2x-4x streams if judder is acceptable. Desktop Linux holds frames with Wayland's presentation feedback or KMS; on X11 and macOS, which don't report when a picture was shown, the row says it is not used, as it does with the PC's frame times. With VRR chosen on Android the row says it is not used and a saved choice does nothing; on desktop it stands aside while VRR is active and engages when VRR falls back to V-Sync on a fixed-refresh or windowed display. Balanced already shows a stream at a half to a quarter of the refresh at that cadence and FPS-capped and Smoothest pacing hold a frame that comes early for its turn without it, so the row says it is not used with those, as it does with the PC's frame times, VRR, a screen that sets its own refresh, Render through Vulkan and Frame Warp (both show a frame at the next refresh), and a refresh that is not 2 to 4 times the frame rate at the mode the stream switches the screen to (the highest whole multiple of the frame rate the screen has, else it keeps the highest refresh); with Reduce refresh rate Android picks the refresh during the stream, so the row says nothing of it. Two cases the row can't tell: on an external display, which gives Android no refresh timing, nothing is held, and with Upscaling frames are held but the phase lock is off. The desktop row sits under V-Sync and is hidden while V-Sync is off; it says it is not used at a display refresh that is not 2 to 4 times the frame rate, on Windows in Fullscreen with VRR off at the refresh of the mode Fullscreen switches to (the one closest to the stream's size and frame rate), and says nothing of the refresh under KMS, whose video planes pick their own mode. On the main settings page both apps judge the main frame rate and resolution; a PC, game or profile with its own frame rate is judged on its own page on desktop, and can differ from the main page's note on Android."
+advice = "On by default. On a display at 2 to 4 times the stream's frame rate (60 fps on 120 Hz), with V-Sync on and no active VRR, shows every frame for the same number of refreshes. The desktop holds each picture until the refresh that opens its turn and gives its present to the swap chain just after it, with the phase lock aimed at that present lead; on Android each Lowest latency frame is stamped for its turn and the phase lock aims at the turn. Holding adds ~6-16 ms of presentation delay on 60 fps at 120 Hz and has zero delay or overhead on 1:1 or non-multiple streams; turn it off for lowest delay on 2x-4x streams if judder is acceptable. Desktop Linux holds frames with Wayland's presentation feedback or KMS; on X11 and macOS, which don't report when a picture was shown, the row says it is not used. With VRR chosen on Android the row says it is not used and a saved choice does nothing; on desktop it stands aside while VRR is active and engages when VRR falls back to V-Sync on a fixed-refresh or windowed display. Balanced already shows a stream at a half to a quarter of the refresh at that cadence and FPS-capped and Smoothest pacing hold a frame that comes early for its turn without it, so the row says it is not used with those, as it does with a Lowest-latency release method other than Standard, VRR, a screen that sets its own refresh, Render through Vulkan and Frame Warp (both show a frame at the next refresh), and a refresh that is not 2 to 4 times the frame rate at the mode the stream switches the screen to (the highest whole multiple of the frame rate the screen has, else it keeps the highest refresh); with Reduce refresh rate Android picks the refresh during the stream, so the row says nothing of it. Two cases the row can't tell: on an external display, which gives Android no refresh timing, nothing is held, and with Upscaling frames are held but the phase lock is off. The desktop row sits under V-Sync and is hidden while V-Sync is off; it says it is not used at a display refresh that is not 2 to 4 times the frame rate, on Windows in Fullscreen with VRR off at the refresh of the mode Fullscreen switches to (the one closest to the stream's size and frame rate), and says nothing of the refresh under KMS, whose video planes pick their own mode. On the main settings page both apps judge the main frame rate and resolution; a PC, game or profile with its own frame rate is judged on its own page on desktop, and can differ from the main page's note on Android."
 
 [[android_setting]]
 key = "checkbox_phase_lock"
@@ -2753,7 +2781,7 @@ kind = "bool"
 xml_default = "false"
 scope = "global"
 desktop_key = "gamepad_radial_wheel"
-advice = "Hold Start for about 0.4 s during a stream to open an 8-sector quick wheel for Control Center, mouse mode, keyboard, HUD cycle, Windows shortcuts, mic/clip, and cancelable disconnect. Short-tapping Start still passes to the game, and leaving this off adds zero Start delay."
+advice = "Hold Start for about 0.4 seconds to open the wheel. You can open Control Center, switch mouse mode, open the PC keyboard, change the performance overlay, take a screenshot, save a clip, mute the mic, or disconnect with a chance to cancel. A short press still goes to the game, with no added delay when the wheel is off."
 
 [[android_setting]]
 key = "analog_scrolling"
@@ -3540,6 +3568,16 @@ desktop_key = "mute_on_focus_loss"
 advice = "Enable to silence the stream while another app is in front: in split screen, in a freeform window or in picture-in-picture. The stream keeps running and the sound returns as soon as it is back in front; what plays meanwhile is not heard later. Applies to the next stream."
 
 [[android_setting]]
+key = "list_during_calls"
+category = "category_audio_settings"
+tier = "more"
+kind = "list"
+xml_default = "pause"
+scope = "global"
+picker = { array = "@array/during_calls_names", default_index = 0 }
+advice = "Pause keeps a private call away from the PC: while a call is on, this device plays no game sound and sends no microphone, and the stream says so with a Keep playing button for that call. Choose Keep playing for voice chat in an app on this device, such as Discord; Android may still give the microphone to that app alone. A phone call always pauses. Applies to the next stream."
+
+[[android_setting]]
 key = "checkbox_enable_audiofx"
 category = "category_audio_settings"
 tier = "more"
@@ -3557,6 +3595,17 @@ xml_default = "false"
 scope = "global"
 desktop_key = "audio_passthrough"
 advice = "Enable for a receiver, soundbar or TV that decodes Dolby Digital or Dolby Digital Plus, or takes multichannel PCM as is. Asks the PC for a format the audio output reports it plays, and keeps Opus otherwise. Dolby comes in 32 ms frames, so sound arrives later than Opus. Android 10 and later; hidden elsewhere."
+
+[[android_setting]]
+key = "list_audio_passthrough_format"
+category = "category_audio_settings"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "global"
+shown_while = { parent = "checkbox_audio_passthrough", on = true }
+picker = { array = "@array/audio_passthrough_format_names", default_index = 0 }
+advice = "Automatic prefers PCM, then E-AC3, then AC3. Choose one Dolby format for stereo or 5.1 on the next stream. If the output or PC cannot use it, Nightjar keeps Opus."
 
 [[android_setting]]
 key = "checkbox_audio_haptics"
@@ -4039,7 +4088,16 @@ tier = "more"
 kind = "list"
 xml_default = "auto"
 scope = "global"
-advice = "Auto by default: every HEVC decoder gets the Android and vendor low-latency flags except non-Fire-TV Codec2 Amlogic decoders (`c2.amlogic`), where Auto omits those flags and disables HEVC reference-frame invalidation (notifying once on stream start) to avoid ~1 FPS display stalls; Fire TV and older `omx.amlogic` decoders keep the flags. On forces the flags on `c2.amlogic` decoders too (and restores HEVC RFI outside Fire TV), with a warning in the log. Off omits them on any device and disables HEVC reference-frame invalidation; choose Off if HEVC video shows artifacts, stutters, or freezes. H.264, AV1 and decoder performance hints keep their own settings. Off is stored in the older switch's key `checkbox_disable_hevc_low_latency` as true, so older saved values keep their meaning; this key only tells Auto from On. Applies to the next stream and decoder benchmark; changing it invalidates previous benchmark results."
+advice = "Auto by default: every HEVC decoder gets the Android and vendor low-latency flags except non-Fire-TV Codec2 Amlogic decoders (`c2.amlogic`), where Auto omits those flags and disables HEVC reference-frame invalidation (notifying once on stream start) to avoid ~1 FPS display stalls; Fire TV and older `omx.amlogic` decoders keep the flags. On forces the flags on `c2.amlogic` decoders too (and restores HEVC RFI outside Fire TV), with a warning in the log. Off omits them on any device and disables HEVC reference-frame invalidation; choose Off if HEVC video shows artifacts, stutters, or freezes. AV1 has its own setting; H.264 and decoder performance hints are not affected. Off is stored in the older switch's key `checkbox_disable_hevc_low_latency` as true, so older saved values keep their meaning; this key only tells Auto from On. Applies to the next stream and decoder benchmark; changing it invalidates previous benchmark results."
+
+[[android_setting]]
+key = "list_av1_low_latency_mode"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "global"
+advice = "Shown only on devices with an AV1 decoder. Auto by default: AV1 decoders get the Android and vendor low-latency flags, and a decoder that hung with them goes without both from then on, also after an app update. On sends them again to such a decoder. Off never sends them; choose Off if AV1 has sound but no picture, stutters or freezes. A decoder may then hold frames back, which adds delay. Low-latency decoding switched off before 7.2.0 counts as Off where it is still stored. Applies to the next stream and decoder benchmark; changing it invalidates previous benchmark results."
 
 [[android_setting]]
 key = "checkbox_vulkan_render"
@@ -4083,7 +4141,7 @@ category = "category_advanced_compatibility"
 tier = "more"
 kind = "action"
 scope = "global"
-advice = "Shown only after a decoder stopped taking input with vendor low-latency keys and was switched off them automatically. Clears the saved list so the next stream tries those keys again."
+advice = "Shown only after a decoder hung with its low-latency keys and was switched off them automatically: the vendor's and Android's own. App updates keep the list, a system update clears it. This clears it now, so the next stream tries those keys again."
 
 [[android_setting]]
 key = "more_advanced"
@@ -4182,7 +4240,7 @@ advice = "Open to create, rename, duplicate or delete named profiles (sets of st
 [[desktop_setting]]
 key = "settings_version"
 rust_type = "u32"
-default_expr = "3"
+default_expr = "4"
 scope = "migration"
 override_allowed = false
 
@@ -4406,7 +4464,7 @@ override_allowed = true
 [[desktop_setting]]
 key = "frame_pacing"
 rust_type = "FramePacing"
-default_expr = "FramePacing::Latency"
+default_expr = "FramePacing::STANDARD"
 scope = "layer"
 override_allowed = true
 android_key = "frame_pacing"
@@ -5045,6 +5103,14 @@ override_allowed = true
 android_key = "checkbox_frame_warp"
 
 [[desktop_setting]]
+key = "motion_cover"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_motion_cover"
+
+[[desktop_setting]]
 key = "open_on_start"
 rust_type = "OpenOnStart"
 default_expr = "OpenOnStart::Pcs"
@@ -5166,6 +5232,20 @@ override_allowed = false
 
 [[desktop_setting]]
 key = "setup_card_seen"
+rust_type = "bool"
+default_expr = "false"
+scope = "ui_state"
+override_allowed = false
+
+[[desktop_setting]]
+key = "control_center_opened"
+rust_type = "bool"
+default_expr = "false"
+scope = "ui_state"
+override_allowed = false
+
+[[desktop_setting]]
+key = "balanced_pacing_notice"
 rust_type = "bool"
 default_expr = "false"
 scope = "ui_state"

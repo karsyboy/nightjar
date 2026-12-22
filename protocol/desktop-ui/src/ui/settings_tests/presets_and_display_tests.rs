@@ -219,9 +219,10 @@ fn a_preset_sets_and_reads_the_desktops_settings() {
         Settings {
             codec: CodecPreference::Av1,
             prefer_yuv444: true,
+            frame_pacing: crate::config::FramePacing::Latency,
             ..Settings::default()
         },
-        "the rest are the defaults"
+        "Native's Lowest latency, and the rest are the defaults"
     );
     assert_eq!(
         presets::chosen(&preset_current(&Settings::default(), true)),
@@ -340,6 +341,12 @@ fn frame_pacing_is_one_row_when_vrr_is_off() {
             ..Settings::default()
         });
         f.l.tearing_supported = true;
+        f.l.settings_view.section = "Essentials";
+        f.settle();
+        assert_eq!(
+            setting_keys(&f).contains(&"frame_pacing"),
+            frame_pacing_shown
+        );
         open_folds(&mut f);
         f.l.settings_view.section = "Display & image";
         f.settle();
@@ -1133,13 +1140,12 @@ fn update_check_status_shows_live_feedback_in_settings_and_about() {
     f.settle();
     assert!(shows(&f, "Nightjar 7.5.0 is available."));
 
-    f.l.update_status = UpdateCheckStatus::Failed("rate limit".into());
+    f.l.update_status = UpdateCheckStatus::Failed;
     f.settle();
-    assert!(
-        f.drawn
-            .iter()
-            .any(|t| t.contains("Couldn’t check for updates") && t.contains("rate limit"))
-    );
+    assert!(shows(
+        &f,
+        "Couldn’t check for updates. Check your internet connection, or try again later."
+    ));
 
     // About page also surfaces manual update check button + live status feedback.
     f.l.go(Screen::About);

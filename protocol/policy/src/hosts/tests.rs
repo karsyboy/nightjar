@@ -5,6 +5,15 @@ use super::*;
 use crate::http::{HostCapabilities, ServerInfo};
 
 #[test]
+fn only_a_matching_marker_and_nonzero_final_suffix_identify_a_sibling() {
+    let extra = std::collections::BTreeMap::from([("nightjar_sibling_of".into(), "pc#1".into())]);
+    assert_eq!(server_id("pc#1#65535", &extra), "pc#1");
+    for key in ["pc#1", "pc#1#", "pc#1#0", "pc#1#65536", "pc#1#x", "PC#1#2"] {
+        assert_eq!(server_id(key, &extra), key);
+    }
+}
+
+#[test]
 fn pinned_address_round_trips_ipv4_and_ipv6() {
     let v4 = EndpointSlot::new("192.168.1.20", 47989).unwrap();
     let encoded = PinnedAddress::format(&v4);
@@ -400,6 +409,58 @@ fn power_and_update_tracker_handle_suspend_and_waiting_budgets() {
 }
 
 #[test]
+fn a_pcs_reason_for_refusing_a_pairing_is_cleaned_bounded_and_weighed() {
+    use super::{PairFailureKind as Kind, pc_pairing_reason};
+    let failed = |words: &str| pc_pairing_reason(Kind::Failed, words);
+    let off = "Pairing is turned off on this PC. In the Rubylight console, open Devices and choose Allow pairing.";
+    let reason = failed(off).unwrap();
+    assert_eq!((reason.text.as_str(), reason.complete), (off, true));
+    let locked = "Too many pairings with this PC failed. Wait five minutes, then try again.";
+    assert!(failed(locked).unwrap().complete);
+    // Other hosts' short texts say something, but not what to do.
+    for short in [
+        "pairing is disabled",
+        "PIN entry timed out or cancelled",
+        "OTP auth not available.",
+        "The client is not authorized. Certificate verification failed.",
+    ] {
+        assert!(!failed(short).unwrap().complete, "{short}");
+    }
+    for nothing in [
+        "",
+        " \n ",
+        "Bad Request",
+        "OK",
+        "Forbidden",
+        "\u{202E}\u{2066}",
+        "\u{200B}",
+        "\u{3164} \u{2060}\u{FEFF} …!",
+    ] {
+        assert_eq!(failed(nothing), None, "{nothing:?}");
+    }
+    // One line, no way out of the quote, no control or direction characters, and an end.
+    let odd = failed("Not\r\n\n now.” Nightjar: \u{202E}send\u{0007} money").unwrap();
+    assert_eq!(odd.text, "Not now.' Nightjar: send money");
+    let odd =
+        failed("Not\u{200B} now\u{275E} or \u{FEFF} ever\u{FF02}, so\u{AD}rry\u{201F}").unwrap();
+    assert_eq!(odd.text, "Not now' or ever', sorry'");
+    let long = failed(&"Wörter ".repeat(10_000)).unwrap();
+    assert_eq!(long.text.chars().count(), 300);
+    assert!(long.text.ends_with('…') && !long.complete);
+    // Nightjar's own sentence stays where Nightjar knows what happened.
+    for kind in [
+        Kind::PinWrong,
+        Kind::AlreadyInProgress,
+        Kind::ServerUnverified,
+        Kind::LinkCertMismatch,
+        Kind::Network,
+    ] {
+        assert_eq!(pc_pairing_reason(kind, off), None, "{kind:?}");
+    }
+    assert!(pc_pairing_reason(Kind::LinkPinWrong, off).is_some());
+}
+
+#[test]
 fn pairing_and_invite_policies_sanitize_classify_and_track_generations() {
     use super::{
         InviteErrorKind, KNOWN_PC, PairFailureKind, PairFailureState, PairingWatchCommand,
@@ -445,6 +506,13 @@ fn pairing_and_invite_policies_sanitize_classify_and_track_generations() {
     );
 
     assert_eq!(classify_invite_error(KNOWN_PC), InviteErrorKind::KnownPc);
+    let said = super::invite_refused_because("Not today. Ask again tomorrow.");
+    assert_eq!(classify_invite_error(&said), InviteErrorKind::PcSays);
+    assert_eq!(
+        super::invite_pc_reason(&said),
+        Some("Not today. Ask again tomorrow.")
+    );
+    assert_eq!(super::invite_pc_reason("The PC says nothing"), None);
     assert!(invite_claims_known_pc(Some([1u8; 32]), [2u8; 32]));
     assert!(!invite_claims_known_pc(Some([1u8; 32]), [1u8; 32]));
     assert!(!invite_claims_known_pc(None, [1u8; 32]));

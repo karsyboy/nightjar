@@ -55,6 +55,8 @@ public final class HostActions {
         void onWakeSent(ComputerDetails computer);
         default void onWakeEnded(ComputerDetails computer) {}
         default void pairingChanged() {}
+        /** The player closed the PIN, or the message of a failed pairing, without trying again. */
+        default void onPairingCancelled() {}
         void pausePolling();
         void resumePolling();
     }
@@ -195,6 +197,7 @@ public final class HostActions {
                     if (!currentPairing(generation)) return;
                     cancelPairing();
                     callbacks.resumePolling();
+                    callbacks.onPairingCancelled();
                 });
         callbacks.pausePolling();
         LimeLog.info("Pairing started");
@@ -258,7 +261,11 @@ public final class HostActions {
             int failedAttempt = pairingGeneration;
             showPairingFailure(failure, fromLink ? null : () -> {
                 if (!currentPairing(failedAttempt) || !callbacks.isForeground()) return;
-                if (oneTimePin) pairWithOneTimePin(computer); else pair(computer);
+                // The PC may have moved while the failure was on screen. Its pairing is saved only for a current route.
+                ComputerManagerService.ComputerManagerBinder binder = callbacks.binder();
+                ComputerDetails live = binder == null ? null : binder.getComputer(computer.uuid);
+                ComputerDetails now = live == null ? computer : live;
+                if (oneTimePin) pairWithOneTimePin(now); else pair(now);
             });
         }
         LinkGate.release(this, activity);
@@ -310,8 +317,9 @@ public final class HostActions {
     /**
      * An offline PC that offers waking from away, seen from outside its network ({@link AwayWake#path}), gets the
      * magic packets and one of its wake relays at once. Elsewhere today's wake runs; should its wait end with the PC
-     * still away, a relay kept for it is asked next (a network away may number itself like the home one), and away
-     * without a relay the failure says how to get one.
+     * still away, a relay kept for it is asked next (a network away may number itself like the home one). Away without
+     * a relay the packets rarely arrive: that and what works is said at once, or with the failure where being away is
+     * only a guess (a routed home network looks the same).
      */
     @VisibleForTesting
     void wake(ComputerDetails computer, WakeRelayKeys.Kept kept, boolean onPcNetwork, HostWaker.Sender sender,
@@ -323,8 +331,10 @@ public final class HostActions {
             askRelay.run();
             return;
         }
-        String noRelay = path == AwayWake.Path.NO_RELAY ? AwayWake.noRelay(computer.displayName()).in(activity) : null;
-        startWake(computer, sender, io, clock, askRelay, noRelay);
+        String away = onPcNetwork ? null : Away.wakeHint(activity, computer);
+        String noRelay = away != null ? away
+                : path == AwayWake.Path.NO_RELAY ? AwayWake.noRelay(computer.displayName()).in(activity) : null;
+        startWake(computer, sender, io, clock, askRelay, noRelay, away != null);
     }
 
     /** The magic packets once more, and one of the PC's wake relays asked, with its progress and outcome. */
@@ -349,15 +359,16 @@ public final class HostActions {
 
     @VisibleForTesting
     void startWake(final ComputerDetails computer, HostWaker.Sender sender, Executor io, LongSupplier clock) {
-        startWake(computer, sender, io, clock, null, null);
+        startWake(computer, sender, io, clock, null, null, false);
     }
 
     /**
      * Today's wake: the magic packets until the PC answers or the wait ends. Should it end with the PC still away,
      * {@code askRelay} runs next when there is one, else the failure ends with {@code noRelay} when there is one.
+     * {@code sayNow} shows {@code noRelay} as the wait starts instead; a wait that then runs out has nothing to add.
      */
     private void startWake(final ComputerDetails computer, HostWaker.Sender sender, Executor io, LongSupplier clock,
-                           Runnable askRelay, String noRelay) {
+                           Runnable askRelay, String noRelay, boolean sayNow) {
         if (computer.state == ComputerDetails.State.ONLINE) {
             // Already online: the PC's card says so; no toast needed.
             return;
@@ -373,7 +384,7 @@ public final class HostActions {
         }
         endWake();
         final String uuid = computer.uuid;
-        final Runnable retry = () -> startWake(computer, sender, io, clock, askRelay, noRelay);
+        final Runnable retry = () -> startWake(computer, sender, io, clock, askRelay, noRelay, sayNow);
         wakeComputer = computer;
         waker = new HostWaker(main, io, sender, () -> {
             ComputerManagerService.ComputerManagerBinder binder = callbacks.binder();
@@ -392,6 +403,7 @@ public final class HostActions {
                     askRelay.run();
                     return;
                 }
+                if (sayNow) return;
                 String message = withHint(activity.getString(R.string.console_wake_timeout, computer.displayName()),
                         noRelay);
                 if (callbacks.isForeground()) {
@@ -407,14 +419,16 @@ public final class HostActions {
                     askRelay.run();
                     return;
                 }
-                showError(R.string.pcview_menu_send_wol, withHint(activity.getString(R.string.wol_fail), noRelay),
-                        retry);
+                // Said even where the first words were about being away: no signal went out at all.
+                showError(R.string.pcview_menu_send_wol,
+                        withHint(activity.getString(R.string.wol_fail), sayNow ? null : noRelay), retry);
             }
         });
         callbacks.onWakeSent(computer);
         waker.start();
         // Waking progress is silent: onWakeSent already shows it on the PC's card, and a retry or
-        // relay re-entering here must not toast per cycle. Only the final failure below speaks.
+        // relay re-entering here must not toast per cycle. Only the final failure speaks, or a wake that rarely works.
+        if (sayNow && isWaking()) showError(computer.displayName(), noRelay, null);
     }
 
     private static String withHint(String message, String hint) {
@@ -729,9 +743,17 @@ public final class HostActions {
     void pinAddress(ComputerDetails computer, ComputerDetails.AddressTuple address) {
         ComputerManagerService.ComputerManagerBinder binder = requireBinder(R.string.host_menu_connection_address);
         if (binder == null) return;
-        binder.pinAddress(computer.uuid, address);
+        if (!binder.pinAddress(computer.uuid, address)) {
+            showError(R.string.host_menu_connection_address,
+                    activity.getString(R.string.host_address_unavailable), null);
+            return;
+        }
         computer.pinnedAddress = address;
-        if (address != null) computer.activeAddress = address;
+        if (address != null && !address.equals(computer.activeAddress)) {
+            computer.activeAddress = address;
+            computer.httpsPort = 0;
+            computer.state = ComputerDetails.State.UNKNOWN;
+        }
     }
 
     @VisibleForTesting
@@ -771,26 +793,37 @@ public final class HostActions {
                     .setPositiveButton(R.string.pair_try_again, (dialog, which) -> retry.run());
         }
         AlertDialog shown = builder.create();
-        keepError(shown, false);
+        keepError(shown);
         UiHelper.showDialog(activity, shown, ignored -> { if (errorDialog == shown) errorDialog = null; });
     }
 
     /** A pairing that failed says so where its PIN stood, on the pairing panel. */
     private void showPairingFailure(CharSequence message, Runnable retry) {
         if (gone()) return;
-        keepError(PairingCinemaSheet.showFailure(
-                activity, activity.getString(R.string.pair_pairing_title), message, retry), true);
+        final boolean[] retried = {false};
+        AlertDialog shown = PairingCinemaSheet.showFailure(activity, activity.getString(R.string.pair_pairing_title), message,
+                retry == null ? null : () -> {
+                    retried[0] = true;
+                    retry.run();
+                });
+        keepError(shown);
+        if (shown == null) return;
+        shown.setOnDismissListener(ignored -> {
+            if (errorDialog != shown) return;
+            errorDialog = null;
+            if (!retried[0] && !gone()) callbacks.onPairingCancelled();
+        });
     }
 
-    private void keepError(AlertDialog shown, boolean attachDismissListener) {
+    private void keepError(AlertDialog shown) {
         if (errorDialog != null && errorDialog != shown && errorDialog.isShowing()) {
             errorDialog.dismiss();
         }
         errorDialog = shown;
-        if (attachDismissListener && shown != null) {
-            shown.setOnDismissListener(ignored -> { if (errorDialog == shown) errorDialog = null; });
-        }
     }
+
+    /** Takes a failure off the screen that another request replaces, without what closing it by hand does. */
+    public void closeError() { keepError(null); }
 
     public boolean isShowingError() { return errorDialog != null && errorDialog.isShowing(); }
 }

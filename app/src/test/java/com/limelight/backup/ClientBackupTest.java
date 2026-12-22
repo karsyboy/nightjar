@@ -7,12 +7,15 @@ package com.limelight.backup;
 
 import android.app.Application;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.preference.PreferenceManager;
 
+import com.limelight.R;
 import com.limelight.binding.input.GamepadStickCalibration;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -26,6 +29,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
@@ -275,6 +279,162 @@ public class ClientBackupTest {
     }
 
     @Test
+    public void restoreReportsAStoreThatCouldNotBeSaved() throws Exception {
+        char[] password = "correct horse".toCharArray();
+        String backup = new ClientBackupManager(context).exportEncrypted(password, false, BackupCrypto.MIN_ITERATIONS);
+        Context fullDisk = new ContextWrapper(context) {
+            @Override
+            public Context getApplicationContext() {
+                return this;
+            }
+
+            @Override
+            public SharedPreferences getSharedPreferences(String name, int mode) {
+                SharedPreferences real = super.getSharedPreferences(name, mode);
+                if (!"osc_modern".equals(name)) return real;
+                return (SharedPreferences) Proxy.newProxyInstance(getClass().getClassLoader(),
+                        new Class<?>[]{SharedPreferences.class}, (proxy, method, args) ->
+                                method.getName().equals("edit") ? failingEditor() : method.invoke(real, args));
+            }
+        };
+        Exception error = assertThrows(ClientBackupManager.SettingsNotSavedException.class,
+                () -> new ClientBackupManager(fullDisk).restoreEncrypted(backup, password, false));
+        assertEquals("The file and password were fine", R.string.backup_restore_not_saved,
+                BackupSyncActivity.applyError(error));
+        assertEquals(R.string.backup_restore_failed_generic, BackupSyncActivity.applyError(new IOException()));
+    }
+
+    @Test
+    public void restoreReportsPairingKeysThatCouldNotBeSaved() throws Exception {
+        char[] password = "correct horse".toCharArray();
+        File identityFile = new File(context.getFilesDir(), "identity.json");
+        Files.write(identityFile.toPath(), "{\"uid\":\"abc\",\"key\":\"secret\"}".getBytes(StandardCharsets.UTF_8));
+        String backup = new ClientBackupManager(context).exportEncrypted(password, true, BackupCrypto.MIN_ITERATIONS);
+        Context fullDisk = new ContextWrapper(context) {
+            @Override
+            public Context getApplicationContext() {
+                return this;
+            }
+
+            @Override
+            public File getFilesDir() {
+                return new File(identityFile, "a file is no folder");
+            }
+        };
+        Exception error = assertThrows(ClientBackupManager.SettingsNotSavedException.class,
+                () -> new ClientBackupManager(fullDisk).restoreEncrypted(backup, password, true));
+        assertEquals(R.string.backup_restore_not_saved, BackupSyncActivity.applyError(error));
+    }
+
+    private SharedPreferences.Editor failingEditor() {
+        return (SharedPreferences.Editor) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{SharedPreferences.Editor.class},
+                (editor, method, args) -> method.getName().equals("commit") ? false : editor);
+    }
+
+    @Test
+    public void incompleteSectionsCannotClearSettings() throws Exception {
+        char[] password = "pass".toCharArray();
+        String full = manager.exportEncrypted(password, false, FAST_TEST_ITERATIONS);
+        JSONObject root = new JSONObject(new String(BackupCrypto.decrypt(full, password), StandardCharsets.UTF_8));
+        JSONObject sections = root.getJSONObject("sections");
+        SharedPreferences defaults = PreferenceManager.getDefaultSharedPreferences(context);
+        defaults.edit().putString("video_format", "hevc").commit();
+        for (String section : new String[]{"defaultPreferences", "profileStores", "touchLayoutStores"}) {
+            Object value = sections.remove(section);
+            String file = BackupCrypto.encrypt(root.toString().getBytes(StandardCharsets.UTF_8),
+                    password, FAST_TEST_ITERATIONS);
+            assertThrows(BackupCrypto.InvalidBackupFormatException.class,
+                    () -> manager.restoreEncrypted(file, password, false));
+            assertEquals("hevc", defaults.getString("video_format", null));
+            sections.put(section, value);
+        }
+    }
+
+    @Test
+    public void aSettingOfDeeplyNestedJsonIsRefusedBeforeItIsStored() throws Exception {
+        char[] password = "pass".toCharArray();
+        String full = manager.exportEncrypted(password, false, FAST_TEST_ITERATIONS);
+        JSONObject root = new JSONObject(new String(BackupCrypto.decrypt(full, password), StandardCharsets.UTF_8));
+        SharedPreferences defaults = PreferenceManager.getDefaultSharedPreferences(context);
+        defaults.edit().putString("video_format", "hevc").commit();
+        for (int depth : new int[]{300, 100}) {
+            String nested = "[".repeat(depth) + "]".repeat(depth);
+            root.getJSONObject("sections").getJSONObject("defaultPreferences")
+                    .put("video_format", new JSONObject().put("t", "s").put("v", nested));
+            String file = BackupCrypto.encrypt(root.toString().getBytes(StandardCharsets.UTF_8),
+                    password, FAST_TEST_ITERATIONS);
+            if (depth == 300) {
+                assertThrows(BackupCrypto.InvalidBackupFormatException.class,
+                        () -> manager.restoreEncrypted(file, password, false));
+                assertEquals("hevc", defaults.getString("video_format", null));
+            } else {
+                manager.restoreEncrypted(file, password, false);
+                assertEquals(nested, defaults.getString("video_format", null));
+            }
+        }
+    }
+
+    @Test
+    public void oversizedEncryptedBackupCannotReplaceFileOrFolderBackup() throws Exception {
+        // The plaintext fits, but the encoded envelope exceeds the restore limit.
+        context.getSharedPreferences("osc_modern", 0).edit().putString("layout",
+                "x".repeat(ClientBackupManager.MAX_BACKUP_FILE_BYTES * 3 / 4)).commit();
+        char[] password = "pass".toCharArray();
+        // Refused before a document is picked for it.
+        assertThrows(JSONException.class, () -> manager.exportEncrypted(password, false));
+
+        ClientBackupManager sync = new ClientBackupManager(context, null, (uri, encrypted) -> {
+            throw new AssertionError("Folder writer must not run");
+        }, FAST_TEST_ITERATIONS);
+        sync.saveBackupFolder(Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ABackup"));
+        assertThrows(JSONException.class, () -> sync.syncBackupToConfiguredFolder(password, false));
+        assertNotNull(sync.getFolderSyncState().lastSyncError);
+        assertEquals(0, sync.getFolderSyncState().lastSyncAtMs);
+    }
+
+    /** Just enough of a document provider: a document is a file in the cache. */
+    public static final class Documents extends android.provider.DocumentsProvider {
+        private File file(String id) { return new File(getContext().getCacheDir(), id); }
+        @Override public boolean onCreate() { return true; }
+        @Override public android.database.Cursor queryRoots(String[] projection) { return null; }
+        @Override public android.database.Cursor queryChildDocuments(String parent, String[] projection, String order) { return null; }
+        @Override public android.database.Cursor queryDocument(String id, String[] projection) {
+            android.database.MatrixCursor row = new android.database.MatrixCursor(new String[] {"_size"});
+            row.addRow(new Object[] {file(id).length()});
+            return row;
+        }
+        @Override public void deleteDocument(String id) { assertTrue(file(id).delete()); }
+        @Override public android.os.ParcelFileDescriptor openDocument(String id, String mode,
+                android.os.CancellationSignal signal) throws java.io.FileNotFoundException {
+            return android.os.ParcelFileDescriptor.open(file(id), android.os.ParcelFileDescriptor.parseMode(mode));
+        }
+    }
+
+    /** An export that cannot be written leaves nothing that looks like a backup, and never deletes an older one. */
+    @Test
+    public void aFailedExportRemovesOnlyTheDocumentMadeForIt() throws Exception {
+        Documents provider = new Documents();
+        android.content.pm.ProviderInfo info = new android.content.pm.ProviderInfo();
+        info.authority = "backup.documents";
+        info.exported = true;
+        info.grantUriPermissions = true;
+        info.readPermission = "android.permission.MANAGE_DOCUMENTS";
+        info.writePermission = "android.permission.MANAGE_DOCUMENTS";
+        provider.attachInfo(context, info);
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(info.authority, provider);
+        for (String before : new String[] {"", "older backup"}) {
+            File file = new File(context.getCacheDir(), "export.njbackup");
+            Files.writeString(file.toPath(), before);
+            Uri uri = android.provider.DocumentsContract.buildDocumentUri(info.authority, file.getName());
+            // Android cleared the cache while the document was picked.
+            assertThrows(java.io.IOException.class, () -> manager.writeExport(uri, PresetDocument.create(context)));
+            assertEquals(!before.isEmpty(), file.exists());
+            if (file.exists()) assertEquals(before, Files.readString(file.toPath()));
+        }
+    }
+
+    @Test
     public void malformedPairingIdentityRejectedWithoutCorruptingExistingIdentityOrPrefs() throws Exception {
         File identityFile = new File(context.getFilesDir(), "identity.json");
         byte[] original = "{\"uid\":\"existing-valid\"}".getBytes(StandardCharsets.UTF_8);
@@ -288,6 +448,8 @@ public class ClientBackupTest {
                 .put("appVersionName", "test")
                 .put("exportedAtMs", 1L)
                 .put("sections", new JSONObject()
+                        .put("profileStores", new JSONObject())
+                        .put("touchLayoutStores", new JSONObject())
                         .put("defaultPreferences", new JSONObject()
                                 .put("video_format", new JSONObject().put("t", "s").put("v", "av1")))
                         .put("pairingIdentityB64", "!!!not-valid-base64!!!"));
@@ -309,6 +471,8 @@ public class ClientBackupTest {
                 .put("appVersionName", "test")
                 .put("exportedAtMs", 1L)
                 .put("sections", new JSONObject()
+                        .put("profileStores", new JSONObject())
+                        .put("touchLayoutStores", new JSONObject())
                         .put("defaultPreferences", new JSONObject()
                                 .put("video_format", new JSONObject().put("t", "s").put("v", "av1")))
                         .put("pairingIdentityB64", Base64.getEncoder().encodeToString("not json".getBytes(StandardCharsets.UTF_8))));

@@ -247,6 +247,8 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
     }
 
     private void openWheelUi() {
+        // The hold timer runs on main. Clear touch slots and their resends before neutralizing the host.
+        if (game.modernController != null) game.modernController.releaseInput();
         if (game.controllerHandler != null) {
             // Release all held game inputs so zero interference reaches the host while wheel is open.
             game.controllerHandler.releaseInput();
@@ -350,6 +352,7 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
 
     private void hideView() {
         runOnMain(() -> {
+            if (game.modernController != null) game.modernController.refreshGyro();
             if (view != null) {
                 view.setVisibility(View.GONE);
             }

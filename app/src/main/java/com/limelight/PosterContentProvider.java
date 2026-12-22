@@ -20,6 +20,7 @@ import android.text.TextUtils;
 
 import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.grid.assets.PlaceholderArt;
+import com.limelight.utils.ShortcutHelper;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -72,7 +73,8 @@ public class PosterContentProvider extends ContentProvider {
         }
         String appId = segments.get(APP_ID_PATH_INDEX);
         String uuid = segments.get(COMPUTER_UUID_PATH_INDEX);
-        if (!DiskAssetLoader.isValidCacheKey(appId) || !uuid.matches("[0-9a-fA-F-]+")) {
+        if (!DiskAssetLoader.isValidCacheKey(appId) || (!uuid.matches("[0-9a-fA-F-]+")
+                && !ShortcutHelper.validHostKey(uuid))) {
             throw new FileNotFoundException();
         }
         File file = mDiskAssetLoader.getFile(uuid, appId);
@@ -85,6 +87,12 @@ public class PosterContentProvider extends ContentProvider {
         File poster = titlePosterFile(getContext(), uuid, appId);
         if (poster.isFile()) {
             return ParcelFileDescriptor.open(poster, ParcelFileDescriptor.MODE_READ_ONLY);
+        }
+        // A card keeps the key it was made with until the game is started again, which can be longer than an
+        // earlier version of the cover is kept.
+        File current = file.isFile() ? null : mDiskAssetLoader.findCoverOfSameGame(uuid, appId);
+        if (current != null) {
+            return ParcelFileDescriptor.open(current, ParcelFileDescriptor.MODE_READ_ONLY);
         }
         throw new FileNotFoundException();
     }

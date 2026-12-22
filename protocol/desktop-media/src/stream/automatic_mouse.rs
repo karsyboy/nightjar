@@ -63,6 +63,18 @@ impl Streaming {
             (SDL_GetWindowPixelDensity(window), area, size)
         };
         let picture = self.picture_size(area);
+        #[cfg(target_os = "ios")]
+        let rect = self
+            .mobile
+            .last_video_rect
+            .map(|(rect, _)| rect)
+            .unwrap_or_else(|| {
+                // SAFETY: the live stream window, on the main thread.
+                let safe = unsafe { self.mobile.safe_insets_for(window) };
+                self.mobile
+                    .video_rect(picture, area, density.clamp(1.0, 4.0), safe, &self.settings)
+            });
+        #[cfg(not(target_os = "ios"))]
         let rect = viewport(
             picture,
             area,
@@ -71,6 +83,8 @@ impl Streaming {
         );
         PointerMap {
             rect: (rect.x, rect.y, rect.w, rect.h),
+            #[cfg(any(target_os = "ios", test))]
+            flipped: cfg!(target_os = "ios") && self.settings.flip_screen,
             density: density.max(0.01),
             window: (size.0 as f32, size.1 as f32),
             picture: (
@@ -94,10 +108,22 @@ impl Streaming {
         over.then(|| map.local(x, y)).flatten()
     }
 
+    /// The positions the input filter sent during the present, before anything that comes after
+    /// them: the PC's states that may already answer them, and a position the main loop sends.
+    pub(super) fn note_filter_positions(&mut self) {
+        let sent = self.direct_motion.take_sent_positions();
+        if let Some(auto) = self.mouse_auto.as_mut() {
+            for (x, y) in sent {
+                auto.policy.note_sent(x, y);
+            }
+        }
+    }
+
     /// Once a pass, right after the notices: asks again when the picture's path changed what can
     /// run (video planes engaging), applies the PC's states in order, follows a move the PC made
     /// itself, and lets the recentring window run out.
     pub fn follow_mouse(&mut self, window: *mut SDL_Window) {
+        self.note_filter_positions();
         if self.mouse_auto.is_none() {
             if self.settings.pointer_region_lock || self.confined_rect.is_some() {
                 self.sync_confinement(window);
@@ -602,7 +628,10 @@ pub(super) fn classify_queued_event(event: &SDL_Event, touch: bool) -> (Queued, 
         match SDL_EventType(event.r#type) {
             SDL_EVENT_MOUSE_MOTION => {
                 let motion = event.motion;
-                let kind = if touch && matches!(motion.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) {
+                // Motion the input filter sent as a position is out already.
+                let kind = if direct_motion::sent(event)
+                    || (touch && matches!(motion.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID))
+                {
                     Queued::Other
                 } else {
                     Queued::Motion(motion.xrel, motion.yrel)

@@ -212,6 +212,7 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
     settings.sdr_10bit = true;
     settings.upscaling = config::Upscaling::Fsr1;
     settings.frame_warp = true;
+    settings.motion_cover = true;
     super::small_stream(&mut settings);
     assert!(
         !settings.prefer_yuv444 && !settings.sdr_10bit,
@@ -222,7 +223,10 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
         config::Upscaling::Bilinear,
         "nor upscaling"
     );
-    assert!(!settings.frame_warp, "nor Frame Warp");
+    assert!(
+        !settings.frame_warp && !settings.motion_cover,
+        "nor Frame Warp or Smooth over lost frames"
+    );
     assert_eq!(
         (
             settings.width,
@@ -250,12 +254,16 @@ fn a_session_nobody_sees_needs_no_gpu_renderer() {
         upscaling: config::Upscaling::Fsr1,
         codec: config::CodecPreference::PyroWave,
         frame_warp: true,
+        motion_cover: true,
         ..Default::default()
     };
     assert!(settings.needs_gpu());
     super::input_only_settings(&mut settings);
     assert_eq!(settings.gpu_need(), None);
-    assert!(!settings.frame_warp, "no picture to shift");
+    assert!(
+        !settings.frame_warp && !settings.motion_cover,
+        "no picture to shift"
+    );
     assert_eq!(
         (
             settings.codec,
@@ -570,7 +578,7 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     };
     assert_eq!(
         start_toast(None, None, None, true),
-        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z releases input")
+        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z frees the mouse")
     );
     // It names the key the layout has there: the key labelled Y on QWERTZ.
     crate::shortcuts_runtime::use_layout(&[(
@@ -579,7 +587,7 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     )]);
     assert_eq!(
         start_toast(None, None, None, true),
-        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y releases input")
+        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y frees the mouse")
     );
     crate::shortcuts_runtime::use_layout(&[]);
     // The hint follows the hotkeys as bound.
@@ -842,6 +850,55 @@ fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
         1 << SDL_GAMEPAD_BUTTON_START.0 | 1 << SDL_GAMEPAD_BUTTON_BACK.0,
         "the hint's chord is the one the stream opens its menu with"
     );
+}
+
+#[test]
+fn an_hdr_stream_straight_to_the_display_says_what_keeps_it_in_sdr() {
+    assert_eq!(
+        kms_no_hdr(Some("PyroWave"), false),
+        "PyroWave needs the GPU renderer, which has no HDR output here."
+    );
+    assert_eq!(
+        kms_no_hdr(None, true),
+        "HDR10 is not available on this display."
+    );
+    assert_eq!(
+        kms_no_hdr(None, false),
+        "The GPU renderer has no HDR output here. Set Renderer to Automatic for HDR."
+    );
+}
+
+#[test]
+fn hdr_is_auto_only_while_nobody_turned_it_on_by_hand() {
+    use nightjar_policy::simple_profile::Hdr;
+    let auto = config::Settings {
+        hdr: true,
+        ..Default::default()
+    };
+    let by_hand = config::Settings {
+        simple_hdr: Hdr::Off,
+        ..auto.clone()
+    };
+    let own = layer(&auto, &["hdr"]);
+    let unrelated = layer(&auto, &["fps", "simple_hdr"]);
+    assert!(hdr_is_auto(&auto, [None, None, None], false));
+    assert!(hdr_is_auto(
+        &auto,
+        [Some(&unrelated), None, Some(&unrelated)],
+        false
+    ));
+    assert!(
+        !hdr_is_auto(&by_hand, [None, None, None], false),
+        "the switch under Video"
+    );
+    for layers in [
+        [Some(&own), None, None],
+        [None, Some(&own), None],
+        [None, None, Some(&own)],
+    ] {
+        assert!(!hdr_is_auto(&auto, layers, false), "a layer's own switch");
+    }
+    assert!(!hdr_is_auto(&auto, [None, None, None], true), "--hdr");
 }
 
 #[test]
@@ -1446,6 +1503,20 @@ fn macos_fullscreen_leaves_spaces_for_the_notch() {
         crate::config::WindowMode::Borderless,
         "covering the notch stays the default"
     );
+}
+
+#[test]
+fn copies_of_picked_files_go_at_the_next_start_and_nothing_else_does() {
+    let temp = std::env::temp_dir().join(format!("nightjar-picked-{}", std::process::id()));
+    let inbox = temp.join("io.github.ramazankara.nightjar.ios-Inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("clip.mp4"), b"video").unwrap();
+    std::fs::write(temp.join("notes.txt"), b"kept").unwrap();
+    startup::clear_picked_copies(&temp);
+    assert!(!inbox.exists());
+    assert!(temp.join("notes.txt").is_file());
+    std::fs::remove_dir_all(&temp).unwrap();
+    startup::clear_picked_copies(&temp);
 }
 
 #[test]

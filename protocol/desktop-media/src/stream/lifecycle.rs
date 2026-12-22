@@ -40,7 +40,10 @@ impl Streaming {
         // Without the request the PC sends no notices, so the keyboard stays as the user leaves it.
         if facts.text_input
             && connecting.settings.keyboard_follows_text_fields
-            && let Err(error) = session.send(ClientMessage::TextInputRequest(text_field::request()))
+            && let Err(error) = session.send(ClientMessage::TextInputRequest(text_field::request(
+                cfg!(target_os = "ios"),
+                &connecting.plan.info.capabilities,
+            )))
         {
             eprintln!("nightjar: text field: could not ask for notices: {error}");
         }
@@ -253,7 +256,12 @@ impl Streaming {
                 .as_ref()
                 .map_or(wlan::Status::Inactive, wlan::StreamingMode::status);
         }
-        let direct_motion = direct_motion::DirectMotion::new(session.input_handle(), facts.touch);
+        // iOS uses the touch engine even when the PC lacks native touch.
+        // Its synthetic mouse events must also stay out of the direct filter.
+        let direct_motion = direct_motion::DirectMotion::new(
+            session.input_handle(),
+            facts.touch || cfg!(target_os = "ios"),
+        );
         let warp_presenter = facts.frame_warp.clone().map(|warp| {
             if facts.fps > 0 {
                 warp.set_fps(facts.fps as f32);
@@ -318,8 +326,7 @@ impl Streaming {
             facts,
             pacer: Pacer::with_backlog(connecting.pacing, min_interval, backlog)
                 .with_frame_pacing(settings.frame_pacing, stream_fps)
-                .with_drop_late_frames(true)
-                .with_host_frame_times(false),
+                .with_kms(crate::kms::active()),
             texture: VideoTexture::new(connecting.settings.upscaling == config::Upscaling::Bilinear, hdr_stream),
             upscaler: None,
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
@@ -369,12 +376,16 @@ impl Streaming {
             held_logged: 1,
             held_stats: phase::StatsWatch::default(),
             no_wait_present: false,
-            skipped: present::SkippedPicture::new(std::env::var("NIGHTJAR_PRESENT_HOLD_US").ok().and_then(|us| us.parse().ok()).map_or(present::REFUSED_HOLD, Duration::from_micros)),
+            reading_wait: Default::default(),
+            skipped: present::SkippedPicture::new(std::env::var("NIGHTJAR_PRESENT_HOLD_US").ok().and_then(|us| us.parse().ok()).map_or(present::REFUSED_HOLD, Duration::from_micros))
+                .with_frame_pacing(settings.frame_pacing),
             skipped_picture: None,
             uploaded_epoch: 0,
             miss_watch: present::MissWatch::default(),
             #[cfg(target_os = "linux")]
             gamescope_fifo: present::FifoWatch::default(),
+            #[cfg(target_os = "linux")]
+            grid_presents: false,
             phase_steady_windows: std::env::var("NIGHTJAR_PHASE_STEADY_WINDOWS").ok().and_then(|windows| windows.parse().ok()).unwrap_or(phase::STEADY_WINDOWS),
             scan_waits: (0, 0),
             scan_tally: scan_sync::Tally::default(),
@@ -400,16 +411,21 @@ impl Streaming {
             overlay_opacity: settings.overlay_opacity,
             overlay_opacity_kept: settings.overlay_opacity,
             overlay_kept: (settings.overlay, settings.overlay_mode, settings.overlay_position),
+            menu_kept: MenuSettings::of(&settings),
             overlay: Overlay::default(),
             last_measures: overlay::Measures::default(),
             decoder_fallback_notice: None,
             hardware_poll: HardwarePoll::default(),
             hardware: None,
+            power_watch: power_watch::PowerWatch::start(),
+            power: Default::default(),
+            heat_watch: Default::default(),
             link_notice: None,
             link_lowered_told: false,
             client_took_bitrate: false,
             launch_notice: None,
             keep_change: None,
+            start_bitrate_change: None,
             pipeline_rates: None,
             // A PC that set up no microphone gives Microphone only nothing to do.
             exit: mic_refused.then(|| Exit::Ended(Some(trf(MSG_MIC_NOT_ACCEPTED, &[&facts_host])))),
@@ -506,6 +522,8 @@ impl Streaming {
             #[cfg(target_os = "linux")]
             glass: wl_presentation::Glass::default(),
             #[cfg(target_os = "linux")]
+            glass_row: crate::timing_csv::Glass::default(),
+            #[cfg(target_os = "linux")]
             window_target: WindowTargetCount::default(),
             #[cfg(target_os = "linux")]
             swapchain_hdr_metadata: None,
@@ -520,14 +538,19 @@ impl Streaming {
             host_average: HostAverage::default(),
             last_early: (0, 0),
             last_video: (0, 0, 0),
+            loss_window: LossWindow::default(),
+            pyrowave_loss_window: LossWindow::default(),
             last_skipped: 0,
             behind: stats::Behind::default(),
             started: Instant::now(),
             first_frame: false,
             unshown: render::Unshown::default(),
+            unseen: render::Unseen::default(),
+            capture_wanted: false,
             needs_redraw: true,
             overlay_redraw_at: None,
             hdr_output: hdr_stream.then(|| HdrOutput::new(true)),
+            reported_on_planes: false,
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
             lut: color_lut,
@@ -560,7 +583,12 @@ impl Streaming {
         window: *mut SDL_Window,
         pads: &mut Gamepads,
     ) -> (Option<host_abr::AbrStop>, Teardown) {
+        // These calls run on the window's thread: the log names the one that freezes it.
+        let watch = nightjar_core::hang::HangWatch::start("closing the microphone", |line| {
+            eprintln!("nightjar: {line}")
+        });
         self.microphone = None;
+        watch.next("letting go of keys, controllers and the pointer");
         self.stop_host_abr();
         if let Some(client) = &*lock(&self.shared.host_client) {
             client.cancel_pending_requests();
@@ -596,6 +624,7 @@ impl Streaming {
         // SAFETY: a live window.
         unsafe { SDL_ShowCursor() };
         pads.reset();
+        watch.next("releasing the stream's pictures on the GPU");
         self.skipped_picture = None;
         phase::reset_display_timing();
         self.taken_frames.clear();
@@ -620,6 +649,7 @@ impl Streaming {
         }
         self.lut.destroy();
         self.texture.destroy();
+        watch.next("reading the stream's last numbers");
         if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
             eprintln!("nightjar: decoder {}", lock(&self.shared.decoder_name));
         }
@@ -736,15 +766,16 @@ impl Streaming {
             self.facts.width.clamp(1, i32::from(i16::MAX)) as i16,
             self.facts.height.clamp(1, i32::from(i16::MAX)) as i16,
         );
-        let physical_pad_has_gyro = pads.pads.iter().any(|p| {
-            // SAFETY: open SDL gamepad handle on the UI thread.
-            unsafe { SDL_GamepadHasSensor(p.handle, SDL_SENSOR_GYRO) }
-        });
+        let physical_pad_has_gyro = pads.has_gyro();
+        let onscreen_motion = crate::gamepad::device_motion(&self.settings)
+            && !physical_pad_has_gyro
+            && self.onscreen_pad_shown(pads);
         let host_touch = self.facts.touch;
         let rumble_allowed = self.rumble_allowed();
         let settings = &self.settings;
         let mobile = &mut self.mobile;
         self.session.input(|q| {
+            mobile.announce_onscreen_motion(onscreen_motion, pads, q);
             mobile.tick(
                 now_ms,
                 settings,

@@ -7,14 +7,17 @@
 //! The PC pairs an invited device as a guest only: it may join the game being played when the
 //! player lets it in, and nothing else, until the invite's time ends.
 
-use crate::http::{ClientIdentity, Error, HostClient, InternetPlay, PairResult};
+use crate::http::{
+    ClientIdentity, Error, HostClient, InternetPlay, PairFailure, PairResult, ServerInfo,
+};
 use crate::internet::{self, InternetPath};
+use nightjar_policy::hosts::{PairFailureKind, invite_refused_because, pc_pairing_reason};
 use rubylight_protocol::{invite_uri::InviteUri, pairing_uri::PairingUri};
-use rubylight_traverse::invite::{pairing_pin, rendezvous_secret, PASSPHRASE};
+use rubylight_traverse::invite::{PASSPHRASE, pairing_pin, rendezvous_secret};
 use serde_json::json;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, mpsc},
 };
 
 /// The words for a link that is no invite.
@@ -115,13 +118,23 @@ fn pairing(link: &InviteUri, address: SocketAddr) -> PairingUri {
     }
 }
 
-fn pair_error(error: &Error) -> String {
-    match error {
-        Error::CertificateMismatch => {
+/// Why the pairing for an invite ended as `result`, with the PC's own `words`
+/// ([`HostClient::take_pairing_refusal`]). They count when they say what to do, as when pairing is
+/// turned off there. "No one-time code is live" is about the invite, and [`REFUSED`] says it better.
+fn not_paired(result: &Result<PairResult, Error>, words: Option<String>) -> String {
+    let reason = words.and_then(|words| pc_pairing_reason(PairFailureKind::Declined, &words));
+    if let Some(reason) = reason.filter(|reason| reason.complete) {
+        return invite_refused_because(&reason.text);
+    }
+    match result {
+        Ok(PairResult::AlreadyInProgress) => {
+            "Another device is pairing with this PC. Try the invite again in a minute.".to_owned()
+        }
+        Ok(PairResult::Failed(PairFailure::ServerSignature)) | Err(Error::CertificateMismatch) => {
             "The PC that answered is not the one that made this invite".to_owned()
         }
-        Error::Status { code: 400, .. } => REFUSED.to_owned(),
-        other => format!("Pairing over the internet failed: {other}"),
+        Ok(_) | Err(Error::Status { code: 400, .. }) => REFUSED.to_owned(),
+        Err(other) => format!("Pairing over the internet failed: {other}"),
     }
 }
 
@@ -147,6 +160,31 @@ pub fn redeem_with_lan(
     device_name: &str,
     now: u64,
 ) -> Result<Redeemed, String> {
+    redeem_in_slot(link, extra_lan, identity, device_name, now, &link.unique_id)
+}
+
+/// Redeem on a worker without publishing any tunnel to the host registry.
+/// The caller starts its own path only after committing the verified reply.
+pub fn redeem_pending(
+    link: &InviteUri,
+    extra_lan: &[IpAddr],
+    identity: Arc<ClientIdentity>,
+    device_name: &str,
+    now: u64,
+) -> Result<Redeemed, String> {
+    internet::with_invite_slot(&link.unique_id, |slot| {
+        redeem_in_slot(link, extra_lan, identity, device_name, now, slot)
+    })
+}
+
+fn redeem_in_slot(
+    link: &InviteUri,
+    extra_lan: &[IpAddr],
+    identity: Arc<ClientIdentity>,
+    device_name: &str,
+    now: u64,
+    slot: &str,
+) -> Result<Redeemed, String> {
     if link.expired(now) {
         return Err(EXPIRED.to_owned());
     }
@@ -159,10 +197,10 @@ pub fn redeem_with_lan(
     // starts is made from the link's details, which anyone can write, and is kept under the ID
     // the link names: unless the invite works, it must not stay there, where a PC of the list
     // with that ID would be looked for through it until Nightjar restarts.
-    let own_tunnel = internet::active(&link.unique_id);
-    let redeemed = redeem_over(link, &lan, allow_internet, identity, device_name);
+    let own_tunnel = internet::active(slot);
+    let redeemed = redeem_over(link, &lan, allow_internet, identity, device_name, slot);
     if redeemed.is_err() && !own_tunnel {
-        internet::stop(&link.unique_id);
+        internet::stop(slot);
     }
     redeemed
 }
@@ -197,6 +235,44 @@ fn lan_candidates(link: &InviteUri, extra_lan: &[IpAddr]) -> Vec<IpAddr> {
     out
 }
 
+/// What the PC with `unique_id` says at `at`. Another PC at that address is no answer.
+fn answer_at(
+    at: SocketAddr,
+    identity: &Arc<ClientIdentity>,
+    unique_id: &str,
+) -> Option<ServerInfo> {
+    HostClient::new(&at.ip().to_string(), at.port(), identity.clone())
+        .and_then(|client| client.server_info_http(true))
+        .ok()
+        .filter(|server| server.unique_id == unique_id)
+}
+
+/// Asks all `addresses` at once and gives the first answer with its address, None once every one
+/// of them failed. The others end by themselves, within one request's time limits.
+fn first_answer<T: Send + 'static>(
+    addresses: &[SocketAddr],
+    ask: impl Fn(SocketAddr) -> Option<T> + Clone + Send + 'static,
+) -> Option<(SocketAddr, T)> {
+    let (answers, first) = mpsc::channel();
+    for &at in addresses {
+        let (sender, asking) = (answers.clone(), ask.clone());
+        let spawned = std::thread::Builder::new()
+            .name("invite-lan".into())
+            .spawn(move || {
+                if let Some(answer) = asking(at) {
+                    let _ = sender.send((at, answer));
+                }
+            });
+        if spawned.is_err()
+            && let Some(answer) = ask(at)
+        {
+            return Some((at, answer));
+        }
+    }
+    drop(answers);
+    first.recv().ok()
+}
+
 /// [`redeem`] once the link may be tried: reaches the PC, pairs and fetches this device's own
 /// internet play details.
 fn redeem_over(
@@ -205,27 +281,30 @@ fn redeem_over(
     allow_internet: bool,
     identity: Arc<ClientIdentity>,
     device_name: &str,
+    slot: &str,
 ) -> Result<Redeemed, String> {
     let info = reach_info(link, allow_internet)?;
+    // Away from the PC's network none of its private addresses answers, and each takes the whole
+    // connect timeout to say so. They are asked together, before the paths take their turns.
+    let private: Vec<SocketAddr> = lan
+        .iter()
+        .map(|&ip| SocketAddr::new(ip, info.ports.http))
+        .collect();
+    let mut local = first_answer(&private, {
+        let (identity, unique_id) = (identity.clone(), link.unique_id.clone());
+        move |at| answer_at(at, &identity, &unique_id)
+    });
     let mut answered = None;
-    let (path, address) = internet::reach(
-        &link.unique_id,
-        lan,
-        Some(&info),
-        allow_internet,
-        |at| {
-            let found = HostClient::new(&at.ip().to_string(), at.port(), identity.clone())
-                .and_then(|client| client.server_info_http(true));
-            match found {
-                // Another PC at that address is no answer.
-                Ok(server) if server.unique_id == link.unique_id => {
-                    answered = Some(server);
-                    true
-                }
-                _ => false,
-            }
-        },
-    )
+    let (path, mut address) = internet::reach(slot, lan, Some(&info), allow_internet, |at| {
+        answered = if private.contains(&at) {
+            local
+                .take_if(|(won, _)| *won == at)
+                .map(|(_, server)| server)
+        } else {
+            answer_at(at, &identity, &link.unique_id)
+        };
+        answered.is_some()
+    })
     .map_err(|err| {
         if !allow_internet {
             INTERNET_OFF.to_owned()
@@ -241,15 +320,7 @@ fn redeem_over(
         Ok(PairResult::Paired {
             server_certificate_pem,
         }) => server_certificate_pem,
-        Ok(PairResult::PinWrong) => return Err(REFUSED.to_owned()),
-        Ok(PairResult::AlreadyInProgress) => {
-            return Err(
-                "Another device is pairing with this PC. Try the invite again in a minute."
-                    .to_owned(),
-            )
-        }
-        Ok(PairResult::Failed(failure)) => return Err(format!("Pairing failed: {failure:?}")),
-        Err(error) => return Err(pair_error(&error)),
+        failed => return Err(not_paired(&failed, client.take_pairing_refusal())),
     };
     let paired = HostClient::new(&address.ip().to_string(), address.port(), identity)
         .map_err(|e| e.to_string())?
@@ -293,8 +364,18 @@ fn redeem_over(
     }
     // The link's rendezvous ends soon after it is spent: carry on with this device's own.
     if path == InternetPath::Punched {
-        internet::stop(&link.unique_id);
-        let _ = internet::tunnel(&link.unique_id, &own);
+        if slot == link.unique_id {
+            internet::stop(&link.unique_id);
+            let _ = internet::tunnel(&link.unique_id, &own);
+        } else {
+            // The desktop starts its own path after accepting the result.
+            // Never save the temporary invite listener as the PC's address.
+            let local = rubylight_traverse::client::ClientConfig::loopback_for(&link.unique_id);
+            address = SocketAddr::new(
+                rubylight_traverse::tunnel::bindable_loopback(local),
+                own.ports.http,
+            );
+        }
     }
     Ok(Redeemed {
         unique_id: link.unique_id.clone(),
@@ -405,6 +486,64 @@ mod tests {
     }
 
     #[test]
+    fn silent_private_addresses_cost_one_wait_together() {
+        use std::time::{Duration, Instant};
+        let at = |n: u8| SocketAddr::from(([192, 168, n, 20], 47989));
+        let private = [at(1), at(2), at(3), at(4), at(5)];
+        let silence = Duration::from_secs(1);
+
+        // Away from the PC's network: one silence, not five in a row.
+        let started = Instant::now();
+        let nobody = first_answer(&private, move |_| {
+            std::thread::sleep(silence);
+            None::<u8>
+        });
+        assert_eq!(nobody, None);
+        assert!(started.elapsed() < silence * 3, "{:?}", started.elapsed());
+
+        // On it: the PC's answer, with the address it came from, without waiting for the others.
+        let silence = Duration::from_secs(20);
+        let started = Instant::now();
+        let found = first_answer(&private, move |asked| {
+            if asked != at(4) {
+                std::thread::sleep(silence);
+            }
+            Some(asked)
+        });
+        assert_eq!(found, Some((at(4), at(4))));
+        assert!(started.elapsed() < silence / 2, "{:?}", started.elapsed());
+
+        assert_eq!(first_answer(&[], Some), None);
+    }
+
+    #[test]
+    fn another_pc_at_a_private_address_is_no_answer() {
+        use std::io::{Read, Write};
+        let identity = Arc::new(crate::http::identity::tests::fixture());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                    head.push(byte[0]);
+                }
+                let body = crate::http::serverinfo::tests::RUBYLIGHT;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let own = answer_at(at, &identity, "0123-ABCD").expect("the link's PC");
+        assert_eq!(own.unique_id, "0123-ABCD");
+        assert!(answer_at(at, &identity, "HOST-1").is_none());
+    }
+
+    #[test]
     fn a_pc_without_a_tunnel_has_none_to_keep() {
         // What decides whether a failed redeem ends the tunnel under the link's ID.
         assert!(!internet::active("HOST-1"));
@@ -423,14 +562,33 @@ mod tests {
 
     #[test]
     fn refusals_read_in_plain_words() {
-        assert_eq!(
-            pair_error(&Error::Status {
+        use crate::http::PairStep;
+        let spent = "no one-time pairing code is live: it was used or has expired; show a new one on the PC";
+        let off = "Pairing is turned off on this PC. In the Rubylight console, open Devices and choose Allow pairing.";
+        let declined = PairFailure::Declined(PairStep::ServerCertificate);
+        // The two handshakes refuse in their own way, with the same words.
+        for refused in [
+            Ok(PairResult::Failed(declined)),
+            Err(Error::Status {
                 code: 400,
-                message: "no one-time pairing code is live".into()
+                message: "Bad Request".into(),
             }),
-            REFUSED
-        );
-        assert!(pair_error(&Error::CertificateMismatch).contains("not the one"));
+        ] {
+            for words in [None, Some(spent), Some("invalid one-time PIN")] {
+                assert_eq!(not_paired(&refused, words.map(Into::into)), REFUSED);
+            }
+            assert_eq!(
+                not_paired(&refused, Some(off.into())),
+                format!("The PC says: “{off}”")
+            );
+        }
+        assert_eq!(not_paired(&Ok(PairResult::PinWrong), None), REFUSED);
+        for impostor in [
+            Ok(PairResult::Failed(PairFailure::ServerSignature)),
+            Err(Error::CertificateMismatch),
+        ] {
+            assert!(not_paired(&impostor, None).contains("not the one"));
+        }
         let summary = summary(&link(), 2_000_000_001);
         assert_eq!(summary["name"], "Den PC");
         assert_eq!(summary["expired"], true);

@@ -29,6 +29,7 @@ pub use pad::Pad;
 #[cfg(test)]
 use pad::GUIDE_TAP;
 use pad::Guide;
+pub(crate) use protocol::{HOST_RUMBLE_MS, device_motion};
 #[cfg(test)]
 use protocol::{describe, trigger_effect};
 use protocol::{send_battery, send_state};
@@ -66,6 +67,9 @@ pub struct Gamepads {
     pub pads: Vec<Pad>,
     pub swap_face_buttons: bool,
     pub motion: bool,
+    /// iPhone and iPad: the device's own gyro stands in for player one's ("Use device motion
+    /// sensors" with Motion controls).
+    device_motion: bool,
     pub mappings: std::collections::BTreeMap<String, Mapping>,
     back_opens_menu: bool,
     quit_combo: crate::config::GamepadQuitCombo,
@@ -401,6 +405,7 @@ impl Gamepads {
         }
         self.swap_face_buttons = settings.swap_face_buttons;
         self.motion = settings.controller_motion;
+        self.device_motion = device_motion(settings);
         self.back_opens_menu = settings.back_opens_menu;
         self.quit_combo = settings.gamepad_quit_combo;
         self.menu_combo = settings.gamepad_menu_combo;
@@ -808,16 +813,34 @@ impl Gamepads {
     /// The once-a-stream notice for the controllers this host has no slot for, if one is past the
     /// limit: "This PC takes 4 controllers".
     pub fn refused_notice(&mut self) -> Option<String> {
-        if self.refused_notice_shown
-            || (!self.pads.iter().any(|pad| pad.refused) && !self.sc26.has_refused())
-        {
+        if self.refused_notice_shown {
             return None;
         }
+        let text = self.refused_text()?;
         self.refused_notice_shown = true;
-        Some(trf(
-            "This PC takes {} controllers",
-            &[&self.controller_limit()],
-        ))
+        Some(text)
+    }
+
+    /// The words of [`Self::refused_notice`] while a controller is past the limit.
+    pub fn refused_text(&self) -> Option<String> {
+        (self.pads.iter().any(|pad| pad.refused) || self.sc26.has_refused())
+            .then(|| trf("This PC takes {} controllers", &[&self.controller_limit()]))
+    }
+
+    /// The controllers the PC has during the stream, a line each in the players' order: "Player 1:
+    /// Xbox Controller". With One player all are player 1.
+    pub fn player_lines(&self) -> Vec<String> {
+        let mut players: Vec<(u8, &str)> = self
+            .pads
+            .iter()
+            .filter_map(|pad| Some((pad.slot()?, pad.name.as_str())))
+            .chain(self.sc26.players())
+            .collect();
+        players.sort_by_key(|&(slot, _)| slot);
+        players
+            .into_iter()
+            .map(|(slot, name)| crate::pads_view::player_line(Some(slot), name))
+            .collect()
     }
 
     /// The gamepads the PC has during the stream: player 1 alone with "Controllers" One player
@@ -860,6 +883,19 @@ impl Gamepads {
             swap: self.swap_face_buttons,
             back_as_guide: self.back_as_guide && !self.back_opens_menu,
             dead_zones: self.dead_zones,
+        }
+    }
+
+    /// Input path only, for the Gamescope launcher focus diagnostic.
+    #[cfg(target_os = "linux")]
+    pub fn launcher_pad_source(&self, id: SDL_JoystickID) -> &'static str {
+        if self.sc26.has_synthetic_id(id) {
+            return "direct HID";
+        }
+        match self.pads.iter().find(|p| p.id == id) {
+            Some(pad) if pad.is_steam_virtual() => "Steam virtual gamepad",
+            Some(_) => "SDL gamepad",
+            None => "unknown",
         }
     }
 

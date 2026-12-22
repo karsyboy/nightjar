@@ -1,7 +1,7 @@
 //! Steam Controller (2026) report draining, `InputQueue` flushing, and host-to-hardware
 //! haptics (`0x5504`), settings (`0x5505`), IMU rate (`0x5501`), and release handling.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nightjar_core::input::InputQueue;
 use nightjar_core::input::packets::motion_type;
@@ -18,7 +18,7 @@ use crate::gamepad_types::{
 use super::controller::{Sc26Drained, Sc26PointerEvent, Sc26QueuedEvent};
 use super::manager::{Sc26Driver, Sc26Manager};
 use super::scan::SyncDrainOutcome;
-use super::worker::{WorkerCmd, WorkerEvent, WorkerReport};
+use super::worker::{RUMBLE_LIMIT, WorkerCmd, WorkerEvent, WorkerReport};
 use super::{sc26_arrival_spec, sc26_joystick_id, synth_removed_event};
 
 impl Sc26Manager {
@@ -394,6 +394,51 @@ impl Sc26Manager {
             }
         }
         delivered
+    }
+
+    /// Standard rumble for the controllers sent as `index`, or for every one when `None`. The
+    /// worker keeps it going until zero, for [`RUMBLE_LIMIT`] at most, and leaves it out while the
+    /// host sends `0x5504` haptics.
+    pub fn rumble(&self, index: Option<u16>, low: u16, high: u16) {
+        let Sc26Driver::Async {
+            worker: Some(w), ..
+        } = &self.driver
+        else {
+            return;
+        };
+        for c in &self.controllers {
+            if c.linked && !c.refused && index.is_none_or(|index| u16::from(c.sent_as) == index) {
+                w.send(WorkerCmd::Rumble {
+                    path: c.info.path.clone(),
+                    low,
+                    high,
+                    lasts: RUMBLE_LIMIT,
+                });
+            }
+        }
+    }
+
+    /// One rumble of length `lasts`, for Controller Studio, on the first controller with this key
+    /// ([`Self::pad_entries`]), or on the first of all when `None`. `false` when there is none.
+    pub fn rumble_pulse(&self, key: Option<&str>, low: u16, high: u16, lasts: Duration) -> bool {
+        let Sc26Driver::Async {
+            worker: Some(w), ..
+        } = &self.driver
+        else {
+            return false;
+        };
+        let Some(c) = self.controllers.iter().find(|c| {
+            c.linked && usize::from(c.index) < MAX_PADS && key.is_none_or(|key| c.key() == key)
+        }) else {
+            return false;
+        };
+        w.send(WorkerCmd::Rumble {
+            path: c.info.path.clone(),
+            low,
+            high,
+            lasts,
+        });
+        true
     }
 
     /// Routes host `0x5505` (`SteamSettings`) directly to matching SC26 hardware via HID feature
