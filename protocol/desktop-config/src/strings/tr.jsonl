@@ -2911,6 +2911,8 @@
 ["Press up or down on a controller to move it. Arrow keys move the keyboard and mouse.", "Bir oyun kumandasını taşımak için yukarı veya aşağı basın. Ok tuşları klavye ile fareyi taşır."]
 ["Play a second PC's game beside this one: this stream keeps its half.", "İkinci bir PC'nin oyununu bunun yanında oynayın: bu yayın kendi yarısını korur."]
 ["Who plays where", "Kim nerede oynuyor"]
+["Switch to side by side", "Yan yana düzene geç"]
+["Switch to top and bottom", "Üst ve alt düzene geç"]
 ["End this side", "Bu tarafı sonlandır"]
 ["The other side could not start.", "Diğer taraf başlatılamadı."]
 ["{} on {}", "{1} üzerinde {0}"]

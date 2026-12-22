@@ -154,9 +154,16 @@ public class ControlCenterNavigationTest {
             StreamMenu side = open(activity, state, chosen, null);
             side.select(ControlCenterModel.SPLIT);
             assertNull(side.row(SPLIT_SCREEN));
+            assertNull("a device that cannot cut the screen again", side.row(SPLIT_LAYOUT));
+            side.sheet().dismiss();
+            state.split.layoutLabel = R.string.split_screen_to_top_bottom;
+            side = open(activity, state, chosen, null);
+            side.select(ControlCenterModel.SPLIT);
+            assertEquals("Switch to top and bottom", side.row(SPLIT_LAYOUT).getText().toString());
             side.row(SPLIT_SELECTOR).performClick();
+            side.row(SPLIT_LAYOUT).performClick();
             side.row(SPLIT_END).performClick();
-            assertEquals(Arrays.asList(SPLIT_SELECTOR, SPLIT_END), chosen);
+            assertEquals(Arrays.asList(SPLIT_SELECTOR, SPLIT_LAYOUT, SPLIT_END), chosen);
         }
     }
 

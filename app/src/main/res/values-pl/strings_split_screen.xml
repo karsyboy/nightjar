@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">Kto gra gdzie</string>
     <string name="split_screen_selector_help">Wybierz kontroler albo klawiaturę i mysz, aby przenieść je na drugą stronę.</string>
     <string name="split_screen_keyboard_mouse">Klawiatura i mysz</string>
+    <string name="split_screen_to_side_by_side">Przełącz na obok siebie</string>
+    <string name="split_screen_to_top_bottom">Przełącz na górę i dół</string>
     <string name="split_screen_end_side">Zakończ tę stronę</string>
 </resources>

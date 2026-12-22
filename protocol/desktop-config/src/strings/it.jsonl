@@ -2911,6 +2911,8 @@
 ["Press up or down on a controller to move it. Arrow keys move the keyboard and mouse.", "Premi su o giù su un controller per spostarlo. Le frecce spostano tastiera e mouse."]
 ["Play a second PC's game beside this one: this stream keeps its half.", "Gioca al gioco di un secondo PC accanto a questo: questo streaming mantiene la sua metà."]
 ["Who plays where", "Chi gioca dove"]
+["Switch to side by side", "Passa ad affiancati"]
+["Switch to top and bottom", "Passa a sopra e sotto"]
 ["End this side", "Termina questo lato"]
 ["The other side could not start.", "Impossibile avviare l’altro lato."]
 ["{} on {}", "{0} su {1}"]

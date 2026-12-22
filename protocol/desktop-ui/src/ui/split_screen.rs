@@ -12,6 +12,9 @@ use nightjar_policy::split_screen::{
     self as policy, Input, Layout, SHARE_EVEN, SHARE_MAX, SHARE_MIN, SHARE_STEP, Side,
 };
 
+/// Split screen is for computers: nobody has tried it on an iPhone, iPad or Apple TV yet.
+pub const OFFERED: bool = !cfg!(any(target_os = "ios", target_os = "tvos"));
+
 /// What one side streams, ready to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SideSetup {
@@ -303,6 +306,8 @@ pub enum CardAction {
     Selector,
     /// A new bitrate share.
     Share(u8),
+    /// Cut the screen the other way: each side reconnects in its new half.
+    Layout(Layout),
     /// End this side's stream; the other takes the whole screen.
     EndSide(Side),
     /// Turn the stream into split screen's first side, with this PC's game on the second.
@@ -421,14 +426,16 @@ pub fn show_section(ui: &mut Ui, view: &CardView) -> Option<CardAction> {
             share_line(view.layout, share)
         ),
         |ui, _| {
-            let response = slider(
+            // The line above says the share in both sides' percent.
+            let width = ui.available_width();
+            let response = crate::theme::bare_slider(
                 ui,
+                egui::Id::unique("split-share"),
                 &mut share,
                 SHARE_MIN..=SHARE_MAX,
                 f64::from(SHARE_STEP),
-                percent,
-                |rail| rail.step_by(f64::from(SHARE_STEP)),
-                |field| field.suffix("%"),
+                width,
+                true,
             );
             // The PCs hear of a new share once the slider settles, not at every step of a drag.
             if share != view.share && (!response.dragged() || response.drag_stopped()) {
@@ -436,6 +443,13 @@ pub fn show_section(ui: &mut Ui, view: &CardView) -> Option<CardAction> {
             }
         },
     );
+    let (other, words) = match view.layout {
+        Layout::SideBySide => (Layout::TopBottom, tr("Switch to top and bottom")),
+        Layout::TopBottom => (Layout::SideBySide, tr("Switch to side by side")),
+    };
+    if menu_style::action(ui, G::Screen, words, None).clicked() {
+        out = Some(CardAction::Layout(other));
+    }
     if menu_style::action(ui, G::Leave, tr("End this side"), None).clicked() {
         out = Some(CardAction::EndSide(view.current));
     }
@@ -466,6 +480,100 @@ mod tests {
         assert_eq!((setup.sides[0].host, setup.sides[1].app), (1, 20));
         draft.sides[1].host = Some(1);
         assert_eq!(draft.setup(), Err(policy::PairRefusal::SamePc.en()));
+    }
+
+    /// Drives the form by keys as a controller does, one frame at a time.
+    struct Form {
+        ctx: egui::Context,
+        view: AddView,
+    }
+
+    impl Form {
+        fn new() -> Self {
+            let games = |names: &[&str]| {
+                Some(
+                    (1..)
+                        .zip(names)
+                        .map(|(id, n)| (id, (*n).to_owned()))
+                        .collect(),
+                )
+            };
+            let host = |id, name: &str, games| AddHost {
+                id,
+                name: name.to_owned(),
+                games,
+            };
+            let ctx = egui::Context::default();
+            crate::theme::own_palette();
+            crate::theme::apply(&ctx);
+            let hosts = vec![
+                host(1, "Office", games(&["Racing", "Puzzle"])),
+                host(2, "Attic", games(&["Shooter"])),
+            ];
+            let view = AddView {
+                hosts,
+                ..AddView::default()
+            };
+            let mut form = Self { ctx, view };
+            form.frame(Vec::new());
+            form
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let view = &mut self.view;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                show_add_section(ui, view);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn press(&mut self, key: Key) {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![event(true)]);
+            self.frame(vec![event(false)]);
+            self.frame(Vec::new());
+        }
+
+        fn open(&self) -> bool {
+            egui::Popup::is_any_open(&self.ctx)
+        }
+    }
+
+    #[test]
+    fn a_pick_in_the_control_centers_form_closes_its_list() {
+        let mut form = Form::new();
+        // Layout, then PC.
+        form.press(Key::Tab);
+        form.press(Key::Enter);
+        assert!(form.open());
+        form.press(Key::ArrowDown);
+        form.press(Key::Enter);
+        assert_eq!(form.view.layout, Layout::TopBottom);
+        assert!(!form.open(), "the layout's list");
+        form.press(Key::ArrowDown);
+        form.press(Key::Enter);
+        assert!(form.open());
+        form.press(Key::Enter);
+        assert_eq!(form.view.host, Some(1));
+        assert!(!form.open(), "the PC's list");
+        form.press(Key::ArrowDown);
+        form.press(Key::Enter);
+        assert!(form.open());
+        form.press(Key::ArrowDown);
+        form.press(Key::Enter);
+        assert_eq!(form.view.app, Some(2));
+        assert!(!form.open(), "the game's list");
     }
 
     #[test]

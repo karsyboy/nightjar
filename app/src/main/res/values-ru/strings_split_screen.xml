@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">Кто где играет</string>
     <string name="split_screen_selector_help">Выберите контроллер или клавиатуру с мышью, чтобы перенести их на другую сторону.</string>
     <string name="split_screen_keyboard_mouse">Клавиатура и мышь</string>
+    <string name="split_screen_to_side_by_side">Расположить рядом</string>
+    <string name="split_screen_to_top_bottom">Расположить сверху и снизу</string>
     <string name="split_screen_end_side">Завершить эту сторону</string>
 </resources>

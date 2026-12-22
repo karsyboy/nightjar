@@ -2911,6 +2911,8 @@
 ["Press up or down on a controller to move it. Arrow keys move the keyboard and mouse.", "Nhấn lên hoặc xuống trên tay cầm để di chuyển nó. Phím mũi tên di chuyển bàn phím và chuột."]
 ["Play a second PC's game beside this one: this stream keeps its half.", "Chơi trò chơi của PC thứ hai bên cạnh trò này: luồng này giữ một nửa của nó."]
 ["Who plays where", "Ai chơi ở đâu"]
+["Switch to side by side", "Chuyển sang cạnh nhau"]
+["Switch to top and bottom", "Chuyển sang trên và dưới"]
 ["End this side", "Kết thúc bên này"]
 ["The other side could not start.", "Không thể bắt đầu bên kia."]
 ["{} on {}", "{0} trên {1}"]

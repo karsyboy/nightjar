@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">Wer wo spielt</string>
     <string name="split_screen_selector_help">Wählen Sie einen Controller oder Tastatur und Maus, um sie auf die andere Seite zu verschieben.</string>
     <string name="split_screen_keyboard_mouse">Tastatur und Maus</string>
+    <string name="split_screen_to_side_by_side">Nebeneinander anordnen</string>
+    <string name="split_screen_to_top_bottom">Übereinander anordnen</string>
     <string name="split_screen_end_side">Diese Seite beenden</string>
 </resources>

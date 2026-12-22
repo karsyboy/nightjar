@@ -178,9 +178,12 @@ fn paint_text(
     width
 }
 
-/// Whether Home offers split screen: it takes a paired PC for each side.
-fn splits_screen(view: &View<'_>) -> bool {
-    view.hosts.list.iter().filter(|h| h.paired()).count() >= 2
+/// Whether Home offers split screen: on a computer (`split_screen::OFFERED`, and not in the LG TV app,
+/// which has one stream), with a paired PC for each side.
+fn splits_screen(tv: bool, view: &View<'_>) -> bool {
+    super::split_screen::OFFERED
+        && !tv
+        && view.hosts.list.iter().filter(|h| h.paired()).count() >= 2
 }
 
 /// The width of the Add PC capsule.
@@ -410,7 +413,7 @@ impl Launcher {
                         settings.left() - CAPSULE_GAP
                     };
                     let management = !use_bottom_tabs && bar.width() >= 540.0;
-                    let split = splits_screen(view);
+                    let split = splits_screen(self.tv, view);
                     let shortcuts = 1 + usize::from(management) + usize::from(split);
                     let tools_w = shortcuts as f32 * (BAR_H + CAPSULE_GAP);
                     let reserve = if pc_choice.is_some() && !below {
@@ -898,7 +901,7 @@ impl Launcher {
                 ui.painter()
                     .hline(panel.x_range(), y, Stroke::new(1.0, *OUTLINE_VARIANT));
                 self.navigation_tool(ui, pcs, Screen::Hosts, sense, commands);
-                let split = splits_screen(view);
+                let split = splits_screen(self.tv, view);
                 let split_w = if split { BAR_H + CAPSULE_GAP } else { 0.0 };
                 let width = self
                     .pc_capsule_width(ui, view)

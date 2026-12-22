@@ -52,6 +52,9 @@ public class SplitScreenService extends Service implements InputManager.InputDev
     /** No side: the Control Center is closed. */
     static final int NO_SIDE = -1;
 
+    /** Side to here: cut the screen as {@link #KEY_LAYOUT} says; each side reconnects in its new half. */
+    static final int MSG_LAYOUT = 11;
+
     static final String KEY_PLACED = "placed";
     static final String KEY_PEER = "peer";
     static final String KEY_SHARE = "share";
@@ -63,12 +66,14 @@ public class SplitScreenService extends Service implements InputManager.InputDev
     static final String KEY_PANEL = "panel";
     static final String KEY_DRIVER = "driver";
     static final String KEY_TAB = "tab";
+    static final String KEY_LAYOUT = "layout";
 
     private final Messenger[] sides = new Messenger[2];
     private final boolean[] ended = new boolean[2];
     private final Messenger messenger = new Messenger(new Handler(Looper.getMainLooper(), this::handle));
     private JSONArray placed;
     private int share = 50;
+    private String layout;
     private boolean selector;
     private final String[] games = {"", ""};
     /** The side the one Control Center shows, the side whose inputs drive it, and the side it was asked to show next. */
@@ -105,6 +110,7 @@ public class SplitScreenService extends Service implements InputManager.InputDev
                 if (placed == null) {
                     Bundle data = msg.getData();
                     share = data.getInt(SplitScreen.EXTRA_SHARE, 50);
+                    layout = data.getString(SplitScreen.EXTRA_LAYOUT);
                     placed = parse(data.getString(SplitScreen.EXTRA_PLACED));
                     selector = data.getBoolean(SplitScreen.EXTRA_SELECTOR, false);
                 }
@@ -117,6 +123,10 @@ public class SplitScreenService extends Service implements InputManager.InputDev
                 return true;
             case MSG_SHARE:
                 share = msg.arg1;
+                sendState();
+                return true;
+            case MSG_LAYOUT:
+                layout = msg.getData().getString(KEY_LAYOUT);
                 sendState();
                 return true;
             case MSG_SELECTOR:
@@ -232,6 +242,7 @@ public class SplitScreenService extends Service implements InputManager.InputDev
             data.putString(KEY_PLACED, placed == null ? "[]" : placed.toString());
             data.putParcelable(KEY_PEER, sides[1 - side]);
             data.putInt(KEY_SHARE, share);
+            data.putString(KEY_LAYOUT, layout);
             data.putBoolean(KEY_SELECTOR, selector);
             data.putString(KEY_PADS, names.toString());
             data.putStringArray(KEY_GAMES, games);

@@ -33,5 +33,7 @@
     <string name="split_screen_who_plays_where">Ai chơi ở đâu</string>
     <string name="split_screen_selector_help">Chọn một tay cầm, hoặc bàn phím và chuột, để chuyển sang bên kia.</string>
     <string name="split_screen_keyboard_mouse">Bàn phím và chuột</string>
+    <string name="split_screen_to_side_by_side">Chuyển sang cạnh nhau</string>
+    <string name="split_screen_to_top_bottom">Chuyển sang trên và dưới</string>
     <string name="split_screen_end_side">Kết thúc bên này</string>
 </resources>

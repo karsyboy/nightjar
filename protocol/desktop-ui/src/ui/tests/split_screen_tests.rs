@@ -162,6 +162,31 @@ fn a_new_setup_starts_on_the_game_and_the_sides_are_beside_each_other() {
     assert!(commands.iter().any(|c| matches!(c, Command::StartSplit(_))));
 }
 
+/// The lists share one sheet, and a long one after a short one is as tall as it needs.
+#[test]
+fn a_long_list_after_a_short_one_shows_every_choice() {
+    let mut f = two_pcs();
+    let games = ["Chess", "Golf", "Kart", "Maze", "Pong"];
+    let games = games.iter().zip(20..).map(|(name, id)| named(id, name));
+    f.hosts.list[1].apps = Apps::Loaded(Arc::new(games.collect()));
+    f.hosts.list[0].apps = Apps::Loaded(Arc::new(vec![named(1, "Racing")]));
+    f.settle();
+    f.press(Key::Enter);
+    f.press(Key::Enter);
+    assert_eq!(f.l.split_draft.sides[0].app, Some(1));
+    f.press(Key::ArrowRight);
+    f.press(Key::Enter);
+    scrolled(&mut f);
+    for name in ["Chess", "Golf", "Kart", "Maze", "Pong"] {
+        assert!(
+            f.placed
+                .iter()
+                .any(|(t, rect, clip)| t == name && clip.contains_rect(*rect)),
+            "{name} is cut off"
+        );
+    }
+}
+
 #[test]
 fn b_closes_an_open_list_and_then_leaves_the_page() {
     let mut f = two_pcs();
@@ -187,9 +212,10 @@ fn start_goes_to_what_is_missing() {
     assert!(on(&f, "Pick a game"));
 }
 
-/// Both bars are one thing to land on, moved with left and right; nothing takes typed numbers.
+/// Both bars are one thing to land on, moved with left and right. The bitrate takes a typed number
+/// too; the share does not.
 #[test]
-fn the_bars_move_with_left_and_right_and_have_no_number_to_type() {
+fn the_bars_move_with_left_and_right_and_the_bitrate_takes_a_number() {
     let mut f = two_pcs();
     with_games(&mut f);
     f.settle();
@@ -226,6 +252,20 @@ fn the_bars_move_with_left_and_right_and_have_no_number_to_type() {
         egui::PointerButton::Primary,
     );
     assert_eq!(f.l.split_draft.share, 90);
+    // Enter on the bitrate goes into its number, which takes typing; Down leaves it for the share.
+    press_to(&mut f, Key::ArrowUp, "Bitrate");
+    f.press(Key::Enter);
+    f.frame(vec![egui::Event::Text("77.5".into())]);
+    f.settle();
+    f.press(Key::ArrowDown);
+    scrolled(&mut f);
+    assert_eq!(f.l.split_draft.bitrate_kbps, 77_500);
+    assert!(on(&f, "Bitrate share"));
+    // A controller's A opens the number pad instead.
+    press_to(&mut f, Key::ArrowUp, "Bitrate");
+    f.l.input_source = crate::input_source::InputSource::Pad(crate::glyphs::Style::Xbox);
+    f.press(Key::Enter);
+    assert!(crate::ui::numpad::is_open(&f.ctx));
 }
 
 #[test]
@@ -240,6 +280,12 @@ fn home_offers_split_screen_beside_the_pc_picker_with_two_pcs() {
     f.click_at(split.center(), egui::PointerButton::Primary);
     f.settle();
     assert_eq!(f.l.screen, Screen::SplitScreen);
+    // The LG TV app plays one stream.
+    f.l.tv = true;
+    f.l.go(Screen::Home);
+    f.settle();
+    assert!(f.ctx.read_response(button).is_none());
+    f.l.tv = false;
     // One PC has nothing to share the screen with.
     f.hosts.list.pop();
     f.l.go(Screen::Home);

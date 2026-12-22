@@ -4,10 +4,8 @@
 //! with left and right and reaches everything, Start split screen last, with up and down.
 
 use super::*;
-use crate::stream_overlay_widgets::{
-    bitrate_label, kbps_for, position_for, positions_for, slider_ceiling,
-};
-use crate::ui::popover::{self, PopoverItem, PopoverLeading};
+use crate::stream_overlay_widgets::{kbps_for, position_for, positions_for, slider_ceiling};
+use crate::ui::dialogs::{SheetChoice, choice_sheet};
 
 /// A row whose choices open in a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +75,8 @@ enum End {
     Switch(bool),
     /// A slider draws the rest itself, left of its words.
     Words(String),
+    /// A number to type stands there, this wide.
+    Field(f32),
 }
 
 /// Where Down, Up, Left or Right goes from a row; None leaves it to egui (Up from the first row, to
@@ -258,6 +258,12 @@ impl Launcher {
         ui.add_space(space::L);
         self.split_start(ui, width, missing, &mut page, commands);
 
+        if let Some(pick) = self.split_pick_closed.take() {
+            ui.memory_mut(|m| {
+                m.request_focus(Item::Pick(pick).id());
+                m.move_focus(egui::FocusDirection::None);
+            });
+        }
         if let Some(pick) = self.split_pick {
             self.split_choices(ui, pick, &paired, &page, commands);
         } else {
@@ -265,8 +271,8 @@ impl Launcher {
         }
         if let Some(pick) = page.open {
             // From the next frame on: the press that opened the list is not a choice in it.
-            popover::reset_focus_state(ui.ctx(), Item::Pick(pick).id());
             self.split_pick = Some(pick);
+            self.split_pick_opened = true;
             ui.ctx().request_repaint();
         }
     }
@@ -274,7 +280,16 @@ impl Launcher {
     /// Moves the focus from row to row with the arrow keys and the D-pad: egui's own search goes by
     /// distance, and between a row across the page and two half as wide under it that is a guess.
     fn split_walk(&mut self, ui: &Ui, screen: &[Item], two_columns: bool) {
-        let focused = ui.memory(|m| m.focused());
+        if numpad::is_open(ui.ctx()) {
+            return;
+        }
+        // The bitrate's field belongs to its row.
+        let focused = ui
+            .memory(|m| m.focused())
+            .map(|id| match self.split_field == Some(id) {
+                true => Item::Bitrate.id(),
+                false => id,
+            });
         let items = screen
             .iter()
             .copied()
@@ -377,7 +392,7 @@ impl Launcher {
                 let response = ui.interact(rect, item.id(), Sense::click());
                 let said = match &end {
                     End::Choice(value, _) | End::Words(value) => value.clone(),
-                    End::Switch(_) => String::new(),
+                    End::Switch(_) | End::Field(_) => String::new(),
                 };
                 response.widget_info(|| match end {
                     End::Switch(on) => {
@@ -395,6 +410,9 @@ impl Launcher {
         };
         paint_row(ui, rect, &response, tr(label), tr(hint), &end, item, beside);
         self.focus_item(&response, &item.key(), item == page.first);
+        if item == Item::Bitrate {
+            self.split_bitrate_field(ui, rect, beside, bases, &response);
+        }
         if !response.clicked() || item.slides() {
             return;
         }
@@ -448,7 +466,7 @@ impl Launcher {
                 en(
                     "Video bandwidth per second. Higher looks sharper; lower it if the stream stutters or drops frames.",
                 ),
-                End::Words(bitrate_label(draft.bitrate_kbps)),
+                End::Field(FIELD_W),
             ),
             Item::Share => (
                 en("Bitrate share"),
@@ -517,14 +535,9 @@ impl Launcher {
         beside: bool,
         bases: &[Settings; 2],
     ) -> Response {
-        // Both bars end at the same place, whichever has the longer words.
-        let words = [
-            bitrate_label(self.split_draft.bitrate_kbps),
-            share_line(self.split_draft.layout, self.split_draft.share),
-        ]
-        .iter()
-        .map(|words| measure_value(ui, words))
-        .fold(0.0, f32::max);
+        // Both bars end at the same place, before the bitrate's field and the share's words.
+        let share = share_line(self.split_draft.layout, self.split_draft.share);
+        let words = measure_value(ui, &share).max(FIELD_W);
         let right = rect.right() - ROW_PAD - if beside { words + space::M } else { 0.0 };
         let room = if beside {
             (rect.width() * 0.4).min(right - rect.left() - ROW_PAD - 180.0)
@@ -545,12 +558,7 @@ impl Launcher {
                 .layout(egui::Layout::left_to_right(Align::Center)),
             |ui| match item {
                 Item::Bitrate => {
-                    let pyrowave = bases.iter().any(|s| s.codec.is_pyrowave());
-                    let ceiling = slider_ceiling(
-                        ui.ctx(),
-                        nightjar_policy::bitrate::max_bitrate_kbps(pyrowave),
-                        draft.bitrate_kbps,
-                    );
+                    let ceiling = bitrate_ceiling(ui, bases, draft);
                     // The steps of the Control Center's bitrate bar: fine at the bottom, wide at the top.
                     let before = position_for(draft.bitrate_kbps, ceiling).round();
                     let mut at = before;
@@ -561,6 +569,7 @@ impl Launcher {
                         0.0..=f64::from(positions_for(ceiling)),
                         1.0,
                         room,
+                        false,
                     );
                     if at != before {
                         draft.bitrate_kbps = kbps_for(at, ceiling);
@@ -574,10 +583,89 @@ impl Launcher {
                     SHARE_MIN..=SHARE_MAX,
                     f64::from(SHARE_STEP),
                     room,
+                    false,
                 ),
             },
         )
         .inner
+    }
+
+    /// The bitrate as a number, at the end of its row: clicked it takes typing. From the row, A opens
+    /// the number pad and Enter goes into the field, as Settings' sliders do.
+    fn split_bitrate_field(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        beside: bool,
+        bases: &[Settings; 2],
+        row: &Response,
+    ) {
+        let middle = if beside {
+            rect.center().y
+        } else {
+            rect.top() + 20.0
+        };
+        let size = vec2(FIELD_W, 32.0);
+        let area = Rect::from_min_size(
+            pos2(rect.right() - ROW_PAD - size.x, middle - size.y / 2.0),
+            size,
+        );
+        let ceiling = f64::from(bitrate_ceiling(ui, bases, &self.split_draft)) / 1000.0;
+        let kbps = &mut self.split_draft.bitrate_kbps;
+        let mut mbps = f64::from(*kbps) / 1000.0;
+        // Up and Down leave it for the rows over and under it, as they leave the bar.
+        if self.split_field.is_some() && self.split_field == ui.memory(|m| m.focused()) {
+            for (key, to) in [
+                (Key::ArrowUp, Item::Automatic),
+                (Key::ArrowDown, Item::Share),
+            ] {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                    ui.memory_mut(|m| {
+                        m.request_focus(to.id());
+                        m.move_focus(egui::FocusDirection::None);
+                    });
+                }
+            }
+        }
+        // Before the field is drawn: it selects its number as the focus arrives, so typing replaces it.
+        if let Some(id) = self.split_field
+            && std::mem::take(&mut self.split_types)
+        {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let field = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .scope_id(row.id.with("field"))
+                    .max_rect(area)
+                    .layout(egui::Layout::right_to_left(Align::Center)),
+                |ui| {
+                    step_value(ui, &mut mbps, 0.5..=ceiling, 1.0, |field| {
+                        field.suffix(" Mbps").max_decimals(1).speed(0.5)
+                    })
+                },
+            )
+            .inner;
+        if field.changed() {
+            *kbps = (mbps * 1000.0).round() as u32;
+        }
+        let ctx = ui.ctx();
+        if let Some(typed) = numpad::take_committed(ctx, row.id) {
+            *kbps = (typed.clamp(0.5, ceiling) * 1000.0).round() as u32;
+        }
+        self.split_field = Some(field.id);
+        let asked = row.has_focus()
+            && !numpad::is_open(ctx)
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, Key::F2)
+            });
+        if asked && numpad::pad_active(ctx) {
+            numpad::open(ctx, row.id, mbps, 0.5, ceiling, 1.0, true);
+        } else if asked {
+            self.split_types = true;
+            ctx.request_repaint();
+        }
     }
 
     /// Start split screen, or what is still to choose: pressed too early it goes there.
@@ -644,7 +732,6 @@ impl Launcher {
         page: &Page,
         commands: &mut Vec<Command>,
     ) {
-        let id = Item::Pick(pick).id();
         let Some(row) = page.rows.iter().find(|(i, _)| *i == Item::Pick(pick)) else {
             self.split_pick = None;
             return;
@@ -653,47 +740,31 @@ impl Launcher {
             pos2((row.1.right() - LIST_W).max(row.1.left()), row.1.top()),
             row.1.max,
         );
-        let item = |id: String, label: String, icon: Option<Icon>, selected: bool| PopoverItem {
-            id,
-            label,
-            count: None,
-            selected,
-            leading: icon.map_or(PopoverLeading::None, PopoverLeading::Icon),
-        };
+        // A line's words, its icon, and whether it is the one chosen.
+        let item = |label: String, icon: Option<Icon>, here: bool| (label, icon, here);
         // Each choice with what it sets.
-        let mut choices: Vec<(PopoverItem, Choice)> = Vec::new();
+        let mut choices: Vec<(SheetChoice, Choice)> = Vec::new();
         let draft = &self.split_draft;
         match pick {
             Pick::Layout => {
                 for layout in [Layout::SideBySide, Layout::TopBottom] {
                     let label = tr(layout_label(layout)).to_owned();
                     let here = draft.layout == layout;
-                    choices.push((
-                        item(format!("{layout:?}"), label, None, here),
-                        Choice::Layout(layout),
-                    ));
+                    choices.push((item(label, None, here), Choice::Layout(layout)));
                 }
             }
             Pick::Resolution => {
                 for size in std::iter::once(None).chain(RESOLUTIONS.map(Some)) {
                     let label = resolution_label(size, self.display);
                     let here = draft.resolution == size;
-                    choices.push((
-                        item(format!("{size:?}"), label, None, here),
-                        Choice::Resolution(size),
-                    ));
+                    choices.push((item(label, None, here), Choice::Resolution(size)));
                 }
             }
             Pick::Host(side) => {
                 for host in paired {
                     let here = draft.sides[side.index()].host == Some(host.id);
                     choices.push((
-                        item(
-                            host.id.to_string(),
-                            host.display_name().to_owned(),
-                            Some(Icon::Monitor),
-                            here,
-                        ),
+                        item(host.display_name().to_owned(), Some(Icon::Monitor), here),
                         Choice::Host(side, host.id),
                     ));
                 }
@@ -705,12 +776,7 @@ impl Launcher {
                     Some((Apps::Loaded(apps), _)) => {
                         for app in apps.iter().filter(|a| !a.is_control_action()) {
                             choices.push((
-                                item(
-                                    app.id.to_string(),
-                                    app.name.clone(),
-                                    None,
-                                    d.app == Some(app.id),
-                                ),
+                                item(app.name.clone(), None, d.app == Some(app.id)),
                                 Choice::Game(side, app.id),
                             ));
                         }
@@ -724,12 +790,12 @@ impl Launcher {
                 let now = draft.sides[side.index()].profile;
                 let label = tr("Profile in use").to_owned();
                 choices.push((
-                    item("none".into(), label, None, now.is_none()),
+                    item(label, None, now.is_none()),
                     Choice::Profile(side, None),
                 ));
                 for p in &self.profiles.entries {
                     choices.push((
-                        item(p.id.to_string(), p.name.clone(), None, now == Some(p.id)),
+                        item(p.name.clone(), None, now == Some(p.id)),
                         Choice::Profile(side, Some(p.id)),
                     ));
                 }
@@ -743,7 +809,7 @@ impl Launcher {
                 };
                 let mut add = |name: &str, label: String| {
                     choices.push((
-                        item(format!("device-{name}"), label, None, now == name),
+                        item(label, None, now == name),
                         Choice::Device(pick, name.to_owned()),
                     ));
                 };
@@ -761,16 +827,27 @@ impl Launcher {
             self.split_pick = None;
             return;
         }
-        let items: Vec<PopoverItem> = choices.iter().map(|(item, _)| item.clone()).collect();
-        let mut open = true;
-        let chosen = popover::menu(ui.ctx(), id, anchor, &items, &mut open);
-        if let Some((_, choice)) = chosen.and_then(|i| choices.into_iter().nth(i)) {
+        let lines: Vec<_> = choices.iter().map(|(line, _)| line.clone()).collect();
+        let opened = std::mem::take(&mut self.split_pick_opened);
+        let outcome = choice_sheet(
+            ui.ctx(),
+            Anchor::Below(anchor),
+            anchor.width(),
+            &lines,
+            opened,
+        );
+        if outcome == MenuOutcome::Open {
+            return;
+        }
+        if let MenuOutcome::Chosen(n) = outcome
+            && let Some((_, choice)) = choices.into_iter().nth(n)
+        {
             self.split_draft.choose(choice);
         }
-        if !open {
-            self.split_pick = None;
-            ui.ctx().request_repaint();
-        }
+        self.split_pick = None;
+        // Back on the row the list belongs to with the next frame: the list has the keyboard in this.
+        self.split_pick_closed = Some(pick);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -818,6 +895,16 @@ fn resolution_label(size: Option<(u32, u32)>, screen: Display) -> String {
         Some((w, h)) => format!("{w}×{h}"),
     }
 }
+
+/// The bitrate the bar and its field end at, for the sides' codecs.
+fn bitrate_ceiling(ui: &Ui, bases: &[Settings; 2], draft: &SplitDraft) -> u32 {
+    let pyrowave = bases.iter().any(|s| s.codec.is_pyrowave());
+    let most = nightjar_policy::bitrate::max_bitrate_kbps(pyrowave);
+    slider_ceiling(ui.ctx(), most, draft.bitrate_kbps)
+}
+
+/// What the bitrate's field takes at the end of its row.
+const FIELD_W: f32 = 112.0;
 
 fn measure_value(ui: &Ui, words: &str) -> f32 {
     ui.painter()
@@ -885,6 +972,13 @@ fn paint_row(
             let at = pos2(right - value.size().x, middle - value.size().y / 2.0);
             right = at.x - space::M;
             ui.painter().galley(at, value, ink);
+        }
+        End::Field(width) => {
+            right = if beside {
+                response.rect.left() - space::S
+            } else {
+                right - width - space::M
+            };
         }
         End::Words(value) => {
             let value = one_line(value, regular(text::BODY), *ON_SURFACE, rect.width() * 0.6);

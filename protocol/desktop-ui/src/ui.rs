@@ -51,8 +51,8 @@ mod search;
 mod settings;
 pub use settings::ios::touch_mode_name;
 mod settings_previews;
-mod spring;
 pub mod split_screen;
+mod spring;
 mod store_badges;
 pub mod stream_hud;
 mod types;
@@ -122,6 +122,11 @@ pub struct Launcher {
     pub split_draft: split_screen::SplitDraft,
     /// The setup page's row whose choices are open, and the side the focus was last on.
     split_pick: Option<split_screen::Pick>,
+    split_pick_opened: bool,
+    split_pick_closed: Option<split_screen::Pick>,
+    /// The setup page's bitrate field.
+    split_field: Option<Id>,
+    split_types: bool,
     split_column: nightjar_policy::split_screen::Side,
     pub network: crate::network_types::Network,
     pub ssid_supported: bool,
@@ -469,6 +474,10 @@ impl Launcher {
             no_pcs: false,
             split_draft: Default::default(),
             split_pick: None,
+            split_pick_opened: false,
+            split_pick_closed: None,
+            split_field: None,
+            split_types: false,
             split_column: nightjar_policy::split_screen::Side::First,
             paired_notice: None,
             home_root: false,
@@ -819,9 +828,7 @@ impl Launcher {
                                 Screen::LatencyBenchmark => {
                                     self.latency_benchmark_page(ui, &view, &mut commands)
                                 }
-                                Screen::SplitScreen => {
-                                    self.split_page(ui, &view, &mut commands)
-                                }
+                                Screen::SplitScreen => self.split_page(ui, &view, &mut commands),
                                 Screen::Home
                                 | Screen::Settings
                                 | Screen::HostSettings(_)
